@@ -1,0 +1,5 @@
+# local data, secrets, caches
+data/
+data_demo/
+tushare_token.txt
+__pycache__/

@@ -88,3 +88,11 @@ $env:ASHARE_DEMO=1; streamlit run app.py
 
 ## 6. 测试
 `python -m pytest tests -q`
+
+
+## 多 AI 辩论页（🤝 AI 辩论）
+1. 设置至少两个服务商的 key（环境变量，或在页面上临时粘贴）：`DEEPSEEK_API_KEY`、`ARK_API_KEY`（豆包）、`MOONSHOT_API_KEY`（Kimi）、`DASHSCOPE_API_KEY`（Qwen）、`HUNYUAN_API_KEY`。
+2. 编辑提示词框架 → 同步看板因子或上传报告 → 开始辩论。
+3. 结论按辩论后的票数决定：有效票至少 2 个且某方向过半才算结论，否则显示"无多数结论"。
+4. 记录保存在 `data/ai_debate/sessions/`（演示模式为 `data_demo/`）。数据会发送给第三方服务商；输出不是投资建议。
+5. 默认模型名可能过期，以各服务商控制台为准。接口地区不同可用 `<前缀>_BASE_URL` 覆盖。
