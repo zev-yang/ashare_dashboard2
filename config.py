@@ -90,3 +90,7 @@ TOKEN_FILE = BASE / "tushare_token.txt"
 # 环境变量 ASHARE_AUTO_UPDATE=0 可整体关闭默认值（网页「数据」页里的开关优先）。
 AUTO_UPDATE_DEFAULT = os.environ.get("ASHARE_AUTO_UPDATE", "1") != "0"
 READY_CUTOFF = "17:30"
+
+# ⑦ 汇率因子（美元兑人民币）。eps：MA20 近5个交易日的变化超过它(0.001 = 0.1%)且 MA5 与 MA20 同向才记 ±1，否则记 0；
+# max_stale_days：超过这么多天没有新汇率数据时记为缺失。
+FX_FACTOR = dict(eps=0.001, max_stale_days=10)

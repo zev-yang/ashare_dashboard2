@@ -113,6 +113,9 @@ def_all_df = sec_close[sec_close.index <= asof][[c for c in def_codes if c in se
 def_curve_all = an.basket_curve(def_all_df, def_codes) if len(def_all_df) else pd.Series(dtype=float)
 cb_res = an.cross_border_analysis(proxy_df, bench_close, def_curve_all, asof) if len(proxy_df) else {}
 sec_style_df = an.sector_style_series(sec_close, def_codes, bench_close, asof) if len(sec_close) else pd.DataFrame()
+# ⑦ 汇率因子（美元兑人民币）
+fx_df, fx_info = an.fx_factor_frame(proxy_df, bench_close[bench_close.index <= asof].dropna().index,
+                                    getattr(config, "FX_FACTOR", None))
 
 # 六因子总览集成（实盘快照 + 严格 T+1 滞后回测）
 ov_live, ov_bt, ov_meta = {}, {}, {}
@@ -131,19 +134,19 @@ for nm, info in IDX.items():
         hf_al, fut_s = pd.DataFrame(), pd.Series(dtype=float)
 
     is50 = (info["code"] == "000016") or (nm == "上证50")
-    ov_live[nm] = an.overview_index_history(cls, sec_style_df, etf_f_df, fut_s, mar_f_df, cb_res, is_sse50=is50, asof=asof, lag_t1=False)
-    ov_bt[nm] = an.overview_index_history(cls, sec_style_df, etf_f_df, fut_s, mar_f_df, cb_res, is_sse50=is50, asof=asof, lag_t1=True)
+    ov_live[nm] = an.overview_index_history(cls, sec_style_df, etf_f_df, fut_s, mar_f_df, cb_res, is_sse50=is50, asof=asof, lag_t1=False, fx_df=fx_df)
+    ov_bt[nm] = an.overview_index_history(cls, sec_style_df, etf_f_df, fut_s, mar_f_df, cb_res, is_sse50=is50, asof=asof, lag_t1=True, fx_df=fx_df)
     ov_meta[nm] = {
         "hf": hf_al, "spot_lag": spot_lag, "etf_f": etf_f_df, "mar_f": mar_f_df,
         "basis": f_info["basis"] if f_info else pd.DataFrame(), "is50": is50,
     }
 
-tabs = st.tabs(["总览", "① 避险板块", "② ETF资金", "③ 期指持仓", "④ 融资融券", "⑤ 均线", "⑥ 跨境资金", "说明与限制"])
+tabs = st.tabs(["总览", "① 避险板块", "② ETF资金", "③ 期指持仓", "④ 融资融券", "⑤ 均线", "⑥ 跨境资金", "⑦ 汇率", "说明与限制"])
 
 # ═════════ 总览 ═════════
 with tabs[0]:
     # ── Layer A: 市场风格与流动性政体卡片 ──
-    c_reg1, c_reg2 = st.columns(2)
+    c_reg1, c_reg2, c_reg3 = st.columns(3)
     with c_reg1:
         sec_s_last = sec_style_df.iloc[-1] if len(sec_style_df) else None
         cb_last = cb_res["panel"].iloc[-1] if (cb_res and len(cb_res.get("panel", []))) else None
@@ -165,6 +168,14 @@ with tabs[0]:
         m_txt = f"沪深300融资分位 {pct(mar_300.get('pct'), 0)}" if "pct" in mar_300 else "融资暂无分位"
         e_txt = f"四大宽基ETF 5日净申购 {num(tot_etf5)} 亿" if tot_etf5 == tot_etf5 else "ETF份额无数据"
         c_reg2.metric("在岸资金与杠杆（②ETF + ④融资）", e_txt, m_txt)
+    with c_reg3:
+        if len(fx_df) and pd.notna(fx_df["rate"].iloc[-1]):
+            fx_now = fx_df.iloc[-1]
+            fx_trend = {1.0: "人民币升值", -1.0: "人民币贬值", 0.0: "无明确趋势"}.get(fx_now["sig"], "样本不足")
+            c_reg3.metric("美元兑人民币（⑦ 汇率）", f"{fx_now['rate']:.4f}　{fx_trend}",
+                          f"近20日 {pct(fx_now['chg20'])}", delta_color="off")
+        else:
+            c_reg3.metric("美元兑人民币（⑦ 汇率）", "无数据", "到「⑦ 汇率」页更新", delta_color="off")
 
     # ── Layer B: 6 因子信号矩阵（含综合评级）──
     def _badge(v, is50=False, is_style=False, note=""):
@@ -214,9 +225,10 @@ with tabs[0]:
                 "④融资": _badge(last_ov["f4"], note=m_note),
                 "⑤均线": _badge(last_ov["f5"]),
                 "⑥跨境": _badge(last_ov["f6"], is50, True),
+                "⑦汇率": _badge(last_ov["f7"]),
                 "自身趋势(②~⑤)": last_ov["core_score"],
                 "综合得分": last_ov["avg_score"],
-                "有效因子": f"{int(last_ov['n_active'])}/{4 if is50 else 6}",
+                "有效因子": f"{int(last_ov['n_active'])}/{5 if is50 else 7}",
                 "综合信号": str(last_ov["verdict"]),
                 "风险/状态提示": "；".join(notes) if notes else "正常",
             })
@@ -247,7 +259,7 @@ with tabs[0]:
             num_cols=["自身趋势(②~⑤)", "综合得分"],
             color_cols=["当日", "本周", "本月", "自身趋势(②~⑤)", "综合得分"],
         )
-    st.caption("🔴 +1 = 偏多 ｜ ⚪ 0 = 中性/死区/事件观察 ｜ 🟢 -1 = 偏空。上证50 因重仓银行/石油/电力与防御板块高度重合，①避险与⑥跨境记为 0(重合) 且分母按 4 因子计，其余宽基按 6 因子计。")
+    st.caption("🔴 +1 = 偏多 ｜ ⚪ 0 = 中性/死区/事件观察 ｜ 🟢 -1 = 偏空。上证50 因重仓银行/石油/电力与防御板块高度重合，①避险与⑥跨境记为 0(重合) 且分母按 5 因子计，其余宽基按 7 因子计。⑦汇率：美元兑人民币下行(人民币升值)记 +1，上行(贬值)记 -1。")
 
     with st.expander("展开各指数底层数值明细（ETF规模比、融资分位、期指基差与空单性质）", expanded=False):
         show(
@@ -288,21 +300,21 @@ with tabs[0]:
                 f"（防御篮子 = 角色为\"防御\"的板块成分股前复权等权；正值表示防御跑赢大盘）")
 
     # ── Layer C: 6 因子与综合信号历史回测检验 ──
-    with st.expander("历史回测检验：综合信号与 6 个单因子在各指数上是否真有预测区分度？", expanded=False):
+    with st.expander("历史回测检验：综合信号与 7 个单因子在各指数上是否真有预测区分度？", expanded=False):
         bt_idx = st.radio("选择检验指数", list(IDX.keys()), horizontal=True, key="ov_bt_idx")
         bt_df = ov_bt.get(bt_idx, pd.DataFrame())
         comp_bt, fac_bt = an.overview_backtest(idx_close[IDX[bt_idx]["code"]], bt_df, horizons=(5, 10))
         if len(comp_bt):
             n_samp = int(comp_bt.loc[comp_bt["综合分类"] == "全样本基准", "样本日"].iloc[0]) if (comp_bt["综合分类"] == "全样本基准").any() else 0
             if n_samp < 120:
-                st.warning(f"当前 6 因子重叠样本仅 **{n_samp}** 个交易日（通常因融资/ETF份额/期指默认只回补了 60 天），统计样本偏少；可到「数据」页加大「首次回补交易日数」后重拉。")
+                st.warning(f"当前 7 因子重叠样本仅 **{n_samp}** 个交易日（通常因融资/ETF份额/期指默认只回补了 60 天），统计样本偏少；可到「数据」页加大「首次回补交易日数」后重拉。")
             st.markdown("**① 综合信号分组表现（已对 T+1 早晨披露的 ETF/融资做滞后 1 日防未来对齐）**")
             show(comp_bt, pct_cols=["占比", "后5日均涨跌", "后10日均涨跌", "后5日上涨占比", "方向命中率(5日)"],
                  color_cols=["后5日均涨跌", "后10日均涨跌"])
         else:
             st.info(f"{bt_idx} 当前有效重叠交易日不足 30 天，尚无法运行综合回测。")
         if len(fac_bt):
-            st.markdown("**② 6 个单因子各自独立表现（分别取各自全部可用历史）**")
+            st.markdown("**② 7 个单因子各自独立表现（分别取各自全部可用历史）**")
             show(fac_bt, pct_cols=["触发率(|1|)", "+1后5日均涨跌", "-1后5日均涨跌", "多空差(+1减-1)", "方向命中率(5日)"],
                  color_cols=["+1后5日均涨跌", "-1后5日均涨跌", "多空差(+1减-1)"])
             st.caption("判断标准：若「+1后5日均涨跌」显著高于「-1后5日均涨跌」（多空差显著为正），说明该因子在该指数上确实具备正向区分度；反之接近 0% 说明近乎随机噪声。")
@@ -668,8 +680,74 @@ with tabs[6]:
         else:
             st.info("有效历史重叠交易日不足 30 天，尚无法做历史检验（请先更新代理数据并确保防御板块与沪深300日线对齐）。")
 
-# ═════════ 说明 ═════════
+# ═════════ ⑦ 汇率 ═════════
 with tabs[7]:
+    st.subheader("⑦ 汇率因子：美元兑人民币（USD/CNY）")
+    if st.button("🔄 更新汇率数据（⑤ 外资代理与利率）", key="fx_upd_btn"):
+        run_job("⑤ 外资代理与利率", lambda p: fetchers.download_proxies(p))
+
+    fx_ok = fx_df.dropna(subset=["rate"]) if len(fx_df) else fx_df
+    if not len(fx_ok):
+        st.info("还没有可用的美元兑人民币数据（离岸 USDCNH 或在岸中间价）。请点上方按钮更新。")
+    else:
+        fx_last = fx_ok.iloc[-1]
+        fx_sig = fx_df["sig"].iloc[-1]
+        if pd.isna(fx_df["rate"].iloc[-1]):
+            st.warning(f"汇率数据已过期（最后一条观测 {fx_info['last_obs']}），⑦ 因子在统计截止日记为缺失，请更新。")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("美元兑人民币", f"{fx_last['rate']:.4f}")
+        m2.metric("近5日变化", pct(fx_last["chg5"]))
+        m3.metric("近20日变化", pct(fx_last["chg20"]))
+        m4.metric("⑦ 当前信号", {1.0: "🔴 +1 偏多", -1.0: "🟢 -1 偏空", 0.0: "⚪ 0 中性"}.get(fx_sig, "—"))
+        st.caption(f"数据源：{fx_info['source']}，最后观测 {fx_info['last_obs']}。曲线上行 = 人民币贬值。")
+
+        w1, w2 = st.columns([2, 1])
+        fx_win = w1.radio("走势窗口", ["近120日", "近1年(250日)", "近3年(750日)", "全部历史"], index=1,
+                          horizontal=True, key="fx_win")
+        fx_cmp = w2.selectbox("叠加指数（右轴）", list(IDX), key="fx_cmp")
+        fx_n = {"近120日": 120, "近1年(250日)": 250, "近3年(750日)": 750, "全部历史": 0}[fx_win]
+        fx_view = fx_df.tail(fx_n) if fx_n else fx_df.loc[fx_ok.index[0]:]
+
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        for col, lab, line in (("rate", "美元兑人民币", dict(color="#d62728", width=2.4)),
+                               ("ma5", "MA5", dict(width=1)), ("ma20", "MA20", dict(width=1.2, dash="dash"))):
+            fig.add_trace(go.Scatter(x=fx_view.index, y=fx_view[col], name=lab, line=line), secondary_y=False)
+        cmp_close = idx_close[IDX[fx_cmp]["code"]].reindex(fx_view.index)
+        fig.add_trace(go.Scatter(x=cmp_close.index, y=cmp_close, name=f"{fx_cmp}（右轴）",
+                                 line=dict(color="#888", width=1.2)), secondary_y=True)
+        fig.update_yaxes(title_text="USD/CNY（上行=人民币贬值）", secondary_y=False)
+        fig.update_yaxes(title_text=fx_cmp, secondary_y=True)
+        fig.update_layout(height=430, margin=dict(t=30, b=20), hovermode="x unified",
+                          legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0))
+        st.plotly_chart(fig, width="stretch")
+
+        sig_hist = fx_view["sig"].dropna()
+        if len(sig_hist):
+            colors = ["#d62728" if v > 0 else ("#2ca02c" if v < 0 else "#bbbbbb") for v in sig_hist]
+            fig = go.Figure(go.Scatter(x=sig_hist.index, y=sig_hist, mode="markers", marker=dict(color=colors, size=6)))
+            fig.update_layout(height=200, margin=dict(t=30, b=10), title="⑦ 信号历史（+1 / 0 / -1）",
+                              yaxis=dict(range=[-1.4, 1.4], tickvals=[-1, 0, 1]))
+            st.plotly_chart(fig, width="stretch")
+
+        st.markdown("**⑦ 单因子历史表现（各指数，取各自全部可用历史）**")
+        fx_rows = []
+        for nm, info in IDX.items():
+            _, fac = an.overview_backtest(idx_close[info["code"]], ov_bt.get(nm, pd.DataFrame()), horizons=(5, 10))
+            hit = fac[fac["因子"] == "⑦ 汇率"] if len(fac) else fac
+            if len(hit):
+                fx_rows.append({"指数": nm, **hit.drop(columns="因子").iloc[0].to_dict()})
+        if fx_rows:
+            show(pd.DataFrame(fx_rows),
+                 pct_cols=["触发率(|1|)", "+1后5日均涨跌", "-1后5日均涨跌", "多空差(+1减-1)", "方向命中率(5日)"],
+                 color_cols=["+1后5日均涨跌", "-1后5日均涨跌", "多空差(+1减-1)"])
+        else:
+            st.info("有效样本不足 30 个交易日，暂不能做历史检验。")
+        st.caption(f"规则：MA20 近5日变化超过 ±{fx_info['eps']:.2%} 且 MA5 与 MA20 同向才记 ±1，否则记 0"
+                   "（阈值在 config.py 的 FX_FACTOR 里改，需要用上面的历史检验验证）。"
+                   "注意：⑥ 跨境资金的 5 个子指标里也包含汇率，所以汇率在综合得分里有一部分重复计权。")
+
+# ═════════ 说明 ═════════
+with tabs[8]:
     st.markdown("""
 **数据来源与可得性**
 - 本地日线：指数、ETF、个股（你自己下载）。ETF 日线需含成交额。
@@ -685,4 +763,5 @@ with tabs[7]:
 - 当日/本周/本月：以上一周期最后一个交易日收盘为基准；篮子为成分股等权。
 - ETF 净申购 = 份额变化 × 收盘价；规模归一 = 净申购 ÷ 期初规模。
 - 期指持仓为"前20会员、该品种所有合约合计"；基差为主力合约（持仓量最大）相对指数，未扣分红。
+- ⑦ 汇率因子：美元兑人民币（优先离岸 USDCNH，其次在岸中间价）；下行趋势记 +1，上行趋势记 -1。
 """)

@@ -776,6 +776,60 @@ def sector_style_series(sec_close: pd.DataFrame, def_codes, bench_close: pd.Seri
     }, index=common)
 
 
+# ───────────── ⑦ 汇率因子（美元兑人民币）─────────────
+# (缓存里的代码, 是否按纽约时间 +1 日对齐, 说明)；排在前面的优先
+FX_SOURCES = (("USDCNH", True, "离岸 USDCNH（纽约收盘 +1 日对齐）"), ("USDCNY_MID", False, "在岸中间价 USDCNY（当日）"))
+
+
+def fx_factor_frame(proxy_df: pd.DataFrame, ashare_dates, cfg: dict = None):
+    """⑦ 汇率因子。数值是 1 美元兑多少人民币：下行(人民币升值)=+1，上行(人民币贬值)=-1，其余 0。
+    规则：MA20 近5日变化超过死区 eps，且 MA5 在 MA20 的同一侧。返回 (逐日 DataFrame, 来源信息)。
+    只用当时已知的数据；超过 max_stale_days 天没有新观测则记缺失，不把旧值当成"平稳"。"""
+    cfg = {"eps": 0.001, "max_stale_days": 10, **(cfg or {})}
+    idx = pd.DatetimeIndex(ashare_dates)
+    if proxy_df is None or proxy_df.empty or not len(idx):
+        return pd.DataFrame(), {}
+
+    found = []
+    for symbol, shift_us, label in FX_SOURCES:
+        sub = proxy_df[proxy_df["symbol"] == symbol]
+        dates = pd.to_datetime(sub["date"], errors="coerce")
+        dates = dates[dates.notna() & (pd.to_numeric(sub["close"], errors="coerce") > 0)]
+        if shift_us:
+            dates = dates + pd.Timedelta(days=1)
+        dates = pd.DatetimeIndex(dates[dates <= idx[-1]].unique()).sort_values()
+        if len(dates):
+            found.append((symbol, shift_us, label, dates))
+    if not found:
+        return pd.DataFrame(), {}
+    enough = [f for f in found if len(f[3]) >= 25] or found
+    best = enough[0]
+    for other in enough[1:]:
+        if other[3][-1] > best[3][-1] + pd.Timedelta(days=3):      # 另一来源明显更新时改用它
+            best = other
+    symbol, shift_us, label, dates = best
+
+    rate = _align_proxy_series(proxy_df, symbol, idx, shift_us=shift_us)
+    seen = pd.Series(dates, index=dates)
+    last_obs = seen.reindex(seen.index.union(idx)).sort_index().ffill().reindex(idx)
+    rate = rate.where((pd.Series(idx, index=idx) - last_obs) <= pd.Timedelta(days=cfg["max_stale_days"]))
+
+    ma5 = rate.rolling(5, min_periods=5).mean()
+    ma20 = rate.rolling(20, min_periods=20).mean()
+    slope20 = ma20 / ma20.shift(5) - 1.0
+    sig = pd.Series(np.nan, index=idx, dtype=float)
+    valid = slope20.notna() & ma5.notna()
+    sig[valid] = 0.0
+    sig[valid & (slope20 > cfg["eps"]) & (ma5 > ma20)] = -1.0
+    sig[valid & (slope20 < -cfg["eps"]) & (ma5 < ma20)] = 1.0
+
+    out = pd.DataFrame({"rate": rate, "ma5": ma5, "ma20": ma20, "slope20": slope20,
+                        "chg5": rate / rate.shift(5) - 1.0, "chg20": rate / rate.shift(20) - 1.0,
+                        "sig": sig}, index=idx)
+    raw_last = dates[-1] - pd.Timedelta(days=1) if shift_us else dates[-1]
+    return out, {"symbol": symbol, "source": label, "last_obs": str(raw_last.date()), "eps": cfg["eps"]}
+
+
 def classify_overview_verdict(avg_score: float, n_active: int, f5_ma: float,
                               warn_bull: bool = False, warn_bear: bool = False) -> str:
     if n_active < 3 or avg_score != avg_score:
@@ -793,7 +847,8 @@ def classify_overview_verdict(avg_score: float, n_active: int, f5_ma: float,
 
 def overview_index_history(idx_close: pd.Series, sec_df: pd.DataFrame, etf_df: pd.DataFrame,
                            fut_sig: pd.Series, mar_df: pd.DataFrame, cb_res: dict,
-                           is_sse50: bool = False, asof=None, lag_t1: bool = False) -> pd.DataFrame:
+                           is_sse50: bool = False, asof=None, lag_t1: bool = False,
+                           fx_df: pd.DataFrame = None) -> pd.DataFrame:
     """构建单个指数的 6 因子历史面板（lag_t1=True 用于严格历史回测，将 T+1 早晨披露的 ETF/融资滞后1日）。"""
     px = idx_close.dropna().sort_index()
     if asof is not None:
@@ -844,8 +899,11 @@ def overview_index_history(idx_close: pd.Series, sec_df: pd.DataFrame, etf_df: p
         else:
             f6, crd6 = pd.Series(np.nan, index=idx), pd.Series(False, index=idx)
 
+    # ⑦ 汇率与指数成分无重合，上证50 也计入
+    f7 = fx_df["sig"].reindex(idx) if (fx_df is not None and not fx_df.empty) else pd.Series(np.nan, index=idx)
+
     mat = pd.DataFrame({
-        "f1": f1, "f2": f2, "f3": f3, "f4": f4, "f5": f5, "f6": f6,
+        "f1": f1, "f2": f2, "f3": f3, "f4": f4, "f5": f5, "f6": f6, "f7": f7,
     }, index=idx)
     core_mat = mat[["f2", "f3", "f4", "f5"]]
     n_active = mat.notna().sum(axis=1)
@@ -916,7 +974,7 @@ def overview_backtest(idx_close: pd.Series, ov_bt_df: pd.DataFrame, horizons=(5,
     # 2) 单因子各自表现（每个因子独立取自身全部有效样本日）
     fac_names = [
         ("f1", "① 避险板块"), ("f2", "② ETF资金"), ("f3", "③ 期指持仓"),
-        ("f4", "④ 融资融券"), ("f5", "⑤ 均线"), ("f6", "⑥ 跨境资金"),
+        ("f4", "④ 融资融券"), ("f5", "⑤ 均线"), ("f6", "⑥ 跨境资金"), ("f7", "⑦ 汇率"),
     ]
     fac_rows = []
     h0 = horizons[0]
