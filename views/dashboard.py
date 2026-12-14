@@ -9,6 +9,7 @@ import analytics as an
 import config
 import fetchers
 import loaders
+import score_ui
 from common import (ETF_ALL, IDX, IDX_CODES, NAME, SEC_CODES, amount_panel, close_panel, ds, num, pct,
                     render_freshness, run_job, show, stamp)
 
@@ -44,8 +45,8 @@ st.caption(f"统计截止：{asof.date()}  ｜  红涨绿跌  ｜  本周=周一
 
 # ───────────── 预计算：各模块 ─────────────
 sec_close = close_panel(tuple(SEC_CODES), S, tail=None, adjust="qfq")
-etf_close = close_panel(tuple(ETF_ALL), S)
-etf_amount = amount_panel(tuple(ETF_ALL), S)
+etf_close = close_panel(tuple(ETF_ALL), S, tail=None)          # tail=None：深度回补后的历史不被截成 500 天（加权评分要用）
+etf_amount = amount_panel(tuple(ETF_ALL), S, tail=None)
 
 # 避险
 sec_rows, sec_curves = [], {}
@@ -83,7 +84,7 @@ if len(margin) and len(cons):
     for nm, info in IDX.items():
         cc = cons.loc[cons["index_code"] == info["code"], "code"].tolist()
         if cc:
-            amt = amount_panel(tuple(cc), S)
+            amt = amount_panel(tuple(cc), S, tail=None)
             mg[nm] = an.margin_group(margin, cc, amt)
             mg_sum[nm] = an.margin_summary(mg[nm], asof)
 
@@ -141,7 +142,13 @@ for nm, info in IDX.items():
         "basis": f_info["basis"] if f_info else pd.DataFrame(), "is50": is50,
     }
 
-tabs = st.tabs(["总览", "① 避险板块", "② ETF资金", "③ 期指持仓", "④ 融资融券", "⑤ 均线", "⑥ 跨境资金", "⑦ 汇率", "说明与限制"])
+# 加权评分（🧮 页签）需要的数据：全部来自上面已经算好的变量
+score_D = dict(indexes=IDX, bench=config.BENCH, idx_close=idx_close, sec_close=sec_close, def_codes=def_codes,
+               flow=flow, aum=aum, etf_groups=config.ETF_GROUPS, mg=mg,
+               rank_tot={nm: v["tot"] for nm, v in fut.items()}, basis={nm: v["basis"] for nm, v in fut.items()},
+               cb_series=(cb_res.get("series") if cb_res else None), fx_rate=(fx_df["rate"] if len(fx_df) else None))
+
+tabs = st.tabs(["总览", "🧮 加权评分", "① 避险板块", "② ETF资金", "③ 期指持仓", "④ 融资融券", "⑤ 均线", "⑥ 跨境资金", "⑦ 汇率", "说明与限制"])
 
 # ═════════ 总览 ═════════
 with tabs[0]:
@@ -318,9 +325,14 @@ with tabs[0]:
             show(fac_bt, pct_cols=["触发率(|1|)", "+1后5日均涨跌", "-1后5日均涨跌", "多空差(+1减-1)", "方向命中率(5日)"],
                  color_cols=["+1后5日均涨跌", "-1后5日均涨跌", "多空差(+1减-1)"])
             st.caption("判断标准：若「+1后5日均涨跌」显著高于「-1后5日均涨跌」（多空差显著为正），说明该因子在该指数上确实具备正向区分度；反之接近 0% 说明近乎随机噪声。")
+    st.caption("本页是 ±1 记分的旧版综合信号。🧮 加权评分页签用「历史百分位 + 近期变化 + 不同权重」重算同样七个因子，并把汇率只算一次；两套并排放着，建议先对比观察一段时间。")
+
+# ═════════ 🧮 加权评分 ═════════
+with tabs[1]:
+    score_ui.render(score_D, S, asof, old=ov_live)
 
 # ═════════ ① 避险板块 ═════════
-with tabs[1]:
+with tabs[2]:
     st.subheader("板块当日 / 本周 / 本月涨跌（等权篮子，括号内为相对沪深300超额）")
     show(sec_df, pct_cols=["当日", "本周", "本月", "当日超额", "本周超额", "本月超额", "上涨占比"],
          color_cols=["当日", "本周", "本月", "当日超额", "本周超额", "本月超额"])
@@ -389,7 +401,7 @@ with tabs[1]:
         st.info("本地没有任何板块成分股日线。")
 
 # ═════════ ② ETF资金 ═════════
-with tabs[2]:
+with tabs[3]:
     if not etf_res or all(v is None for v in etf_res.values()):
         st.info("还没有 ETF 份额数据。「数据」页点「更新：ETF份额(上交所)」，或手动导入交易所下载的份额文件。")
     else:
@@ -419,7 +431,7 @@ with tabs[2]:
                    "出现极端值时请当作政策事件看待，不要直接当情绪信号。")
 
 # ═════════ ③ 期指持仓 ═════════
-with tabs[3]:
+with tabs[4]:
     if not fut:
         st.info("还没有期指持仓排名数据。「数据」页点「更新：期指持仓排名(中金所)」，失败则用中金所官网下载后手动导入。")
     else:
@@ -500,7 +512,7 @@ with tabs[3]:
             st.caption("期货公司席位里含大量对冲盘（如券商系席位），净空不等于看空；更有用的是其**变化**，并用上面的历史检验验证。")
 
 # ═════════ ④ 融资融券 ═════════
-with tabs[4]:
+with tabs[5]:
     if not mg_sum:
         st.info("需要同时有：融资融券明细（到「数据」页更新）+ 指数成分股（到「数据」页更新）+ 本地个股日线（用来取成交额）。")
     else:
@@ -532,7 +544,7 @@ with tabs[4]:
                    "数据来自沪深交易所融资融券明细，不是东方财富；东财数据中心页面也有个股明细，但页面没有稳定的下载接口。")
 
 # ═════════ ⑤ 均线 ═════════
-with tabs[5]:
+with tabs[6]:
     rows = [{"指数": nm, "收盘": m["close"], "MA5": m["ma5"], "MA20": m["ma20"], "MA60": m["ma60"],
              "距MA20": m["dist20"], "MA20近5日斜率": m["slope20"], "状态": m["state"], "5/20交叉": m["cross"],
              "近20日在MA60上占比": m["above60_20d"], "判定依据": m["why"]} for nm, m in ma.items()]
@@ -550,7 +562,7 @@ with tabs[5]:
         cols[i % 2].plotly_chart(fig, width="stretch")
 
 # ═════════ ⑥ 跨境资金 ═════════
-with tabs[6]:
+with tabs[7]:
     st.subheader("维度 1：跨境资金与宏观利率（领先 / 共振风格判断）")
 
     have_syms = sorted(set(proxy_df["symbol"])) if len(proxy_df) else []
@@ -681,7 +693,7 @@ with tabs[6]:
             st.info("有效历史重叠交易日不足 30 天，尚无法做历史检验（请先更新代理数据并确保防御板块与沪深300日线对齐）。")
 
 # ═════════ ⑦ 汇率 ═════════
-with tabs[7]:
+with tabs[8]:
     st.subheader("⑦ 汇率因子：美元兑人民币（USD/CNY）")
     if st.button("🔄 更新汇率数据（⑤ 外资代理与利率）", key="fx_upd_btn"):
         run_job("⑤ 外资代理与利率", lambda p: fetchers.download_proxies(p))
@@ -747,7 +759,7 @@ with tabs[7]:
                    "注意：⑥ 跨境资金的 5 个子指标里也包含汇率，所以汇率在综合得分里有一部分重复计权。")
 
 # ═════════ 说明 ═════════
-with tabs[8]:
+with tabs[9]:
     st.markdown("""
 **数据来源与可得性**
 - 本地日线：指数、ETF、个股（你自己下载）。ETF 日线需含成交额。
@@ -764,4 +776,9 @@ with tabs[8]:
 - ETF 净申购 = 份额变化 × 收盘价；规模归一 = 净申购 ÷ 期初规模。
 - 期指持仓为"前20会员、该品种所有合约合计"；基差为主力合约（持仓量最大）相对指数，未扣分红。
 - ⑦ 汇率因子：美元兑人民币（优先离岸 USDCNH，其次在岸中间价）；下行趋势记 +1，上行趋势记 -1。
+
+**🧮 加权评分（新增）**
+- 不再把每个因子记成 +1 / 0 / -1 再取平均：每个因子 = 当前值的历史百分位（水平）+ 近期变化的百分位（动量），七个因子按不同权重加权，再做平滑、连续 3 天确认。
+- 权重是判断，不是拟合结果；样本太短，回测定不出权重。命令行 `python score_report.py` 做更保守的历史检验（只用来否决，不用来挑权重）。
+- 融券只展示、不评分；深度回补在「数据」页「3b. 评分用数据」。方法、权重、限制见该页签最下方的说明。
 """)
