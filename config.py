@@ -3,13 +3,16 @@ import os
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-# 演示模式：读 data_demo/ 里的模拟数据。只有 ASHARE_DEMO=1 且没有指定真实日线目录时才生效，
-# 避免"之前试过演示、环境变量还留在终端里"导致真实数据被演示模式覆盖。
-os.environ["ASHARE_DAILY_DIR"] = r"E:\ashare_data\daily"
-DEMO = os.environ.get("ASHARE_DEMO") == "1" and "ASHARE_DAILY_DIR" not in os.environ
+# 演示模式：只由 ASHARE_DEMO=1 明确开启。开启后一律读写 data_demo/（含 data_demo/daily），完全不碰真实日线目录；
+# make_demo_data.py 也靠这一点保证不会把随机数写进真实数据（以前这里把真实目录写死，演示模式永远开不起来，
+# 而 make_demo_data.py 会照写不误，会覆盖真实日线）。没开演示模式时行为和以前完全一样：日线目录固定为下面这一行。
+# 注意：如果终端里残留 ASHARE_DEMO=1，页面会进入演示模式并显示红色提示条；用 Remove-Item Env:ASHARE_DEMO 关闭。
+DEMO = os.environ.get("ASHARE_DEMO") == "1"
+if not DEMO:
+    os.environ["ASHARE_DAILY_DIR"] = r"E:\ashare_data\daily"
 DATA_ROOT = BASE / ("data_demo" if DEMO else "data")
 # 本地日线目录：把你下载好的指数/ETF/个股日线 csv 放这里（可有子目录），或用环境变量指定
-DAILY_DIR = Path(os.environ.get("ASHARE_DAILY_DIR", DATA_ROOT / "daily"))
+DAILY_DIR = DATA_ROOT / "daily" if DEMO else Path(os.environ.get("ASHARE_DAILY_DIR", DATA_ROOT / "daily"))
 #DAILY_DIR = Path(r"D:\ashare_data\daily")
 CACHE_DIR = DATA_ROOT / "cache"
 for _p in (DAILY_DIR, CACHE_DIR):
@@ -94,3 +97,34 @@ READY_CUTOFF = "17:30"
 # ⑦ 汇率因子（美元兑人民币）。eps：MA20 近5个交易日的变化超过它(0.001 = 0.1%)且 MA5 与 MA20 同向才记 ±1，否则记 0；
 # max_stale_days：超过这么多天没有新汇率数据时记为缺失。
 FX_FACTOR = dict(eps=0.001, max_stale_days=10)
+
+# ───────── 加权评分（指数分析页「🧮 加权评分」、score_report.py）─────────
+# 每个因子：水平分 = 当前值在过去 window 个交易日里的百分位（映射到 -1~+1）；
+#           动量分 = 近期变化幅度（5/10 日或 10/30 日）的百分位（-1~+1）；
+#           因子分 = 水平占比 × 水平分 + (1-水平占比) × 动量分。
+# 综合分 = Σ 权重 × 因子分 × 100（-100~+100），再做 3 日指数平滑；偏多/偏空要连续 3 天超过 ±25 才确认。
+# 权重是判断，不是拟合结果（样本太短，回测定不出权重）；改完权重后用 python score_report.py 重新检验。
+SCORE = dict(
+    window=250,            # 百分位窗口（交易日）
+    min_periods=120,       # 窗口内至少有这么多有效值才给分位；不足 window 时页面标「短历史」
+    smooth=3,              # 先对每个原始指标做 N 日均值，减少单日噪声
+    mom_blend=(0.6, 0.4),  # 动量分 = 0.6 × 短窗口变化的分位 + 0.4 × 长窗口变化的分位
+    horizons={
+        "short": dict(label="短期（5–10 个交易日）", mom_windows=(5, 10)),
+        "mid": dict(label="中期（10–30 个交易日）", mom_windows=(10, 30)),
+    },
+    weights={              # f1=①避险板块 f2=②ETF资金 f3=③期指持仓 f4=④融资融券 f5=⑤均线 f6=⑥跨境资金 f7=⑦汇率；各期之和=1
+        "short": dict(f1=0.12, f2=0.18, f3=0.20, f4=0.17, f5=0.18, f6=0.09, f7=0.06),
+        "mid": dict(f1=0.15, f2=0.14, f3=0.12, f4=0.19, f5=0.22, f6=0.11, f7=0.07),
+    },
+    level_share=dict(f1=0.50, f2=0.40, f3=0.30, f4=0.40, f5=0.50, f6=0.35, f7=0.25),   # 因子分里"水平"的占比，其余是动量
+    crowd_start=0.80,      # ①④ 的拥挤度规则：水平分位超过 80% 后，水平分从 +0.6 逐步滑到 crowd_floor（极端拥挤时不再加分）
+    crowd_floor=-0.60,
+    etf_extreme=0.03,      # ②：5 日净申购/规模 ≥ 3% 视为政策资金（护盘）事件，该日 ② 记 0，页面标注
+    equalize=True,         # 各因子分按自身过去 window 日的波动幅度归一（只用当时已知数据），避免个别因子实际权重偏离名义权重
+    ema_span=3,            # 综合分的指数平滑跨度
+    enter=25, exit=10, confirm_days=3,     # 偏多：连续 3 天 > +25 才确认，回落到 +10 以下才解除；偏空对称
+    min_weight_share=0.70,                 # 当日有数据的因子权重占比低于 70% 时不给结论（数据不足）
+    sens_sets=200, sens_bounds=(0.05, 0.30),   # 权重敏感度：随机抽 200 组权重（每个 5%~30%），看结论是否与默认权重一致
+    deep_backfill_days=750,                # 「数据」页「评分用深度回补」的默认交易日数
+)

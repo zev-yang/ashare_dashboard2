@@ -22,7 +22,9 @@ SCHEMAS = {
     "cffex_rank": ["date", "contract", "variety", "rank", "long_member", "long_oi", "long_chg",
                    "short_member", "short_oi", "short_chg", "vol_member", "vol", "vol_chg"],
     "cffex_daily": ["date", "contract", "variety", "close", "settle", "volume", "oi"],
-    "margin": ["date", "code", "rz_balance", "rz_buy", "rz_repay"],
+    # rz_* = 融资（元）；rq_* = 融券：rq_balance 融券余额（元）、rq_vol 融券余量（股）、rq_sell 融券卖出量（股）。
+    # 融券三列是后加的，旧数据里没有；只用于展示，不进评分（2023 年起融券门槛和限制大幅收紧，历史口径不连续）。
+    "margin": ["date", "code", "rz_balance", "rz_buy", "rz_repay", "rq_balance", "rq_vol", "rq_sell"],
     "etf_shares": ["date", "code", "name", "shares"],
     "index_cons": ["index_code", "code", "name"],
     "proxy_daily": ["date", "symbol", "open", "high", "low", "close", "volume"],
@@ -49,6 +51,9 @@ def read_ds(name) -> pd.DataFrame:
     df = pd.read_csv(p, dtype={"code": str, "index_code": str})
     if "date" in df.columns:
         df["date"] = pd.to_datetime(df["date"])
+    for c in SCHEMAS[name]:                       # 旧文件缺新增的列（如融券）：补成空列，下游不用逐处判断
+        if c not in df.columns:
+            df[c] = np.nan
     return df
 
 
@@ -56,7 +61,7 @@ def append_ds(name, new: pd.DataFrame) -> int:
     if new is None or new.empty:
         return 0
     old = read_ds(name)
-    new = new[SCHEMAS[name]].copy()
+    new = new.reindex(columns=SCHEMAS[name]).copy()          # 来源没有的列（如旧版导入的融资明细没有融券）记为空，不报错
     allx = pd.concat([old, new], ignore_index=True) if len(old) else new
     allx = allx.drop_duplicates(KEYS[name], keep="last")
     if "date" in allx.columns:
@@ -249,12 +254,19 @@ def normalize_margin(df: pd.DataFrame, d) -> pd.DataFrame:
     c_bal = _find(cols, "融资余额")
     c_buy = _find(cols, "融资买入额")
     c_rep = _find(cols, "融资偿还额")
+    # 融券三列可有可无：沪市明细只有余量/卖出量没有余额（余额记为空），深市三列都有。"融资融券余额"要排除掉。
+    c_rqb = _find(cols, "融券余额", none_of=("融资融券",))
+    c_rqv = _find(cols, "融券余量")
+    c_rqs = _find(cols, "融券卖出量")
     if not all([c_code, c_bal, c_buy]):
         raise ParseError(f"无法识别融资融券明细的列。已识别：{cols}")
     out = pd.DataFrame({"date": pd.Timestamp(d),
                         "code": df[c_code].astype(str).str.extract(r"(\d{6})")[0],
                         "rz_balance": _num(df[c_bal]), "rz_buy": _num(df[c_buy]),
-                        "rz_repay": _num(df[c_rep]) if c_rep else np.nan})
+                        "rz_repay": _num(df[c_rep]) if c_rep else np.nan,
+                        "rq_balance": _num(df[c_rqb]) if c_rqb else np.nan,
+                        "rq_vol": _num(df[c_rqv]) if c_rqv else np.nan,
+                        "rq_sell": _num(df[c_rqs]) if c_rqs else np.nan})
     return out.dropna(subset=["code"])[SCHEMAS["margin"]]
 
 
@@ -420,6 +432,27 @@ FETCHERS = {"cffex_rank": _with_sources(fetch_cffex_rank_day, tsrc.fut_rank_day)
 REFRESH_LAST = 3     # 增量更新时，已入库的最近 N 个交易日也重抓覆盖（交易所/数据源可能先放出一部分，之后才补全）
 
 
+class _BatchWriter:
+    """攒几天再一次性写盘。append_ds 每次都要把整张表读出来再写回去，回补几百个交易日时这是最大的耗时
+    （融资融券一张表可达上百万行）；每 every 天写一次，结果和逐日写完全一样。"""
+
+    def __init__(self, name, every=10):
+        self.name, self.every, self.buf = name, every, []
+
+    def add(self, frame) -> int:
+        if frame is None or len(frame) == 0:
+            return 0
+        self.buf.append(frame)
+        if len(self.buf) >= self.every:
+            self.flush()
+        return len(frame)
+
+    def flush(self):
+        if self.buf:
+            frames, self.buf = self.buf, []
+            append_ds(self.name, pd.concat(frames, ignore_index=True))
+
+
 def update_range(name: str, start, end, progress=None, refresh_last: int = 0) -> list:
     """按交易日逐日抓取并入库。已有的日期默认跳过；refresh_last>0 时，已入库的最近 N 个交易日会重新抓取并覆盖
     （避免"早上抓到的是不完整的当日数据，之后再点下载却因日期已存在被跳过"）。重抓不到（尚未发布）不算错误，旧数据保留。
@@ -430,28 +463,32 @@ def update_range(name: str, start, end, progress=None, refresh_last: int = 0) ->
     refresh = {d.date() for d in have_days[-refresh_last:]} if refresh_last else set()
     days = [d for d in cal if d.date() not in have or d.date() in refresh]
     log, ok, fail, refreshed, first_errs, stopped = [], 0, 0, 0, [], False
-    for i, d in enumerate(days):
-        again = d.date() in refresh
-        try:
-            n = append_ds(name, FETCHERS[name](d))
-            if again:
-                refreshed += 1 if n else 0
-            else:
-                ok += 1 if n else 0
-        except Exception as e:  # noqa
-            if again:
-                pass        # 重抓不到：保留已有数据，不计失败
-            else:
-                fail += 1
-                if fail <= 3:
-                    log.append(f"  {d.date()}: {explain(e)}")
-                if ok == 0:
-                    first_errs.append(str(e))
-                    if len(first_errs) >= 3 and len(set(first_errs[-3:])) == 1:
-                        stopped = True
-                        break
-        if progress:
-            progress((i + 1) / max(len(days), 1), f"{name} {d.date()}")
+    sink = _BatchWriter(name)
+    try:
+        for i, d in enumerate(days):
+            again = d.date() in refresh
+            try:
+                n = sink.add(FETCHERS[name](d))
+                if again:
+                    refreshed += 1 if n else 0
+                else:
+                    ok += 1 if n else 0
+            except Exception as e:  # noqa
+                if again:
+                    pass        # 重抓不到：保留已有数据，不计失败
+                else:
+                    fail += 1
+                    if fail <= 3:
+                        log.append(f"  {d.date()}: {explain(e)}")
+                    if ok == 0:
+                        first_errs.append(str(e))
+                        if len(first_errs) >= 3 and len(set(first_errs[-3:])) == 1:
+                            stopped = True
+                            break
+            if progress:
+                progress((i + 1) / max(len(days), 1), f"{name} {d.date()}")
+    finally:
+        sink.flush()                  # 提前停止 / 页面被刷新打断时，已抓到的几天也要落盘
     head = f"{name}: 新增 {ok} 个交易日" + (f"，重抓最近 {refreshed} 天" if refresh_last else "") + f"，失败/尚未发布 {fail} 天"
     if stopped:
         head += f"；连续失败原因相同，已停止（共 {len(days)} 天待抓）。可修好后重试，或在侧边栏手动导入官网文件"
@@ -527,6 +564,47 @@ def download_futures(backfill_days=60, progress=None) -> list:
     log = ["【② 期指】前20会员持仓排名 + 合约日行情，按交易日"]
     log += incremental_update("cffex_daily", backfill_days, progress)
     log += incremental_update("cffex_rank", backfill_days, progress)
+    return log
+
+
+def refetch_margin_lending(days: int = 260, progress=None) -> list:
+    """旧的融资融券数据没有融券三列：把最近 N 个交易日里「融券列全空」的日期重抓一遍并覆盖。
+    已经有融券数据的日期不重复抓；抓不到的日期保留旧数据（融资部分不受影响）。"""
+    df = read_ds("margin")
+    if df.empty:
+        return ["margin: 本地还没有融资融券数据，请先点「① 融资融券」"]
+    has_rq = df[["rq_balance", "rq_vol"]].notna().any(axis=1).groupby(df["date"]).any()
+    need = [d for d in has_rq.index[-int(days):] if not has_rq[d]]
+    sink, ok, fail, log = _BatchWriter("margin"), 0, 0, []
+    try:
+        for i, d in enumerate(need):
+            try:
+                ok += 1 if sink.add(FETCHERS["margin"](d)) else 0
+            except Exception as e:  # noqa
+                fail += 1
+                if fail <= 3:
+                    log.append(f"  {pd.Timestamp(d).date()}: {explain(e)}")
+            if progress:
+                progress((i + 1) / max(len(need), 1), f"融券字段 {pd.Timestamp(d).date()}")
+    finally:
+        sink.flush()
+    return [f"margin 融券字段：最近 {int(days)} 个交易日里需要补 {len(need)} 天，成功 {ok} 天，失败 {fail} 天"] + log
+
+
+def deep_backfill(days: int = None, progress=None) -> list:
+    """评分用深度回补：融资融券 / 期指 / ETF份额补到最近 N 个交易日（默认 750 ≈ 3 年，百分位窗口 250 日 + 预热需要）。
+    已有的日期自动跳过，可以随时中断、下次接着补。指数/ETF/个股日线和外资代理本来就是从 PX_START 起的长历史，不在这里重复。"""
+    days = int(days or getattr(config, "SCORE", {}).get("deep_backfill_days", 750))
+    steps = [("② 期指", lambda p: download_futures(days, p)),
+             ("① 融资融券", lambda p: download_margin(days, p)),
+             ("ETF份额", lambda p: incremental_update("etf_shares", days, p))]
+    log = [f"【评分用深度回补】目标：最近 {days} 个交易日（已有的日期自动跳过，可随时中断后续传）"]
+    for i, (name, fn) in enumerate(steps):
+        sub = (lambda frac, text, i=i, name=name: progress((i + frac) / len(steps), f"{name} · {text}")) if progress else None
+        try:
+            log += fn(sub)
+        except Exception as e:  # noqa
+            log.append(f"{name}: 整步失败 {explain(e)}")
     return log
 
 

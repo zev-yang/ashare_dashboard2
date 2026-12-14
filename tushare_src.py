@@ -141,10 +141,13 @@ def margin_day(d) -> pd.DataFrame:
     df = call("margin_detail", trade_date=_ymd(d))
     if df.empty:
         raise ValueError("Tushare margin_detail 当日无数据（非交易日/未入库/无权限）")
+    num = lambda col: pd.to_numeric(df[col], errors="coerce") if col in df.columns else np.nan  # noqa
     return pd.DataFrame({"date": pd.Timestamp(d), "code": df["ts_code"].astype(str).str[:6],
                          "rz_balance": pd.to_numeric(df["rzye"], errors="coerce"),
                          "rz_buy": pd.to_numeric(df["rzmre"], errors="coerce"),
-                         "rz_repay": pd.to_numeric(df["rzche"], errors="coerce")})
+                         "rz_repay": pd.to_numeric(df["rzche"], errors="coerce"),
+                         # 融券：rqye 余额(元)、rqyl 余量(股)、rqmcl 卖出量(股)。字段缺失时记为空，不影响融资部分
+                         "rq_balance": num("rqye"), "rq_vol": num("rqyl"), "rq_sell": num("rqmcl")})
 
 
 def fut_daily_day(d) -> pd.DataFrame:

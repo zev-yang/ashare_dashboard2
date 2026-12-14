@@ -105,11 +105,23 @@ def ma_status(close: pd.Series, asof=None) -> dict:
 
 
 # ───────────── ETF 资金 ─────────────
-def etf_flow_wide(shares_df: pd.DataFrame, price_wide: pd.DataFrame):
-    """净申购(亿元) = 份额变化 x 当日收盘价（用市价近似净值）。返回 (flow, aum)。"""
+def etf_split_days(sh: pd.DataFrame, px: pd.DataFrame, jump: float = 1.8, tol: float = 0.25) -> pd.DataFrame:
+    """ETF 份额拆分/折算日：份额一天内变成 ×k（或 ÷k），同时价格变成 ÷k（或 ×k），份额×价格基本不变。
+    这种日子"份额变化 × 收盘价"会算出一笔并不存在的巨额申赎，要剔除。真实的大额申购（份额涨、价格不变）不会被误伤。"""
+    r_sh, r_px = sh / sh.shift(1), px / px.shift(1)
+    big = (r_sh >= jump) | (r_sh <= 1.0 / jump)
+    return big & ((r_sh * r_px - 1.0).abs() <= tol)
+
+
+def etf_flow_wide(shares_df: pd.DataFrame, price_wide: pd.DataFrame, split_guard: bool = True):
+    """净申购(亿元) = 份额变化 x 当日收盘价（用市价近似净值）。返回 (flow, aum)。
+    split_guard=True 时，份额拆分/折算当天的净申购记为缺失（见 etf_split_days），规模 aum 不受影响。"""
     sh = shares_df.pivot_table(index="date", columns="code", values="shares", aggfunc="last").sort_index()
     px = price_wide.reindex(columns=sh.columns).reindex(sh.index.union(price_wide.index)).ffill().reindex(sh.index)
-    return sh.diff() * px / 1e8, sh * px / 1e8
+    flow = sh.diff() * px / 1e8
+    if split_guard:
+        flow = flow.mask(etf_split_days(sh, px))
+    return flow, sh * px / 1e8
 
 
 def _sum_period(s: pd.Series, freq):
@@ -177,6 +189,11 @@ def margin_group(margin_df: pd.DataFrame, cons_codes, amount_wide: pd.DataFrame)
     else:
         out["ratio"] = np.nan
     out["coverage"] = len(common) / max(len(cons_codes), 1)
+    # 融券余额（亿元，仅展示、不进评分）：旧数据没有这一列时不输出。rq_cov = 当日有融券余额的成分股占比
+    if "rq_balance" in m.columns and m["rq_balance"].notna().any():
+        rq = m.pivot_table(index="date", columns="code", values="rq_balance", aggfunc="last").sort_index()
+        out["rq_bal"] = rq.sum(axis=1, min_count=1).reindex(out.index) / 1e8
+        out["rq_cov"] = (rq.notna().sum(axis=1) / max(len(cons_codes), 1)).reindex(out.index)
     return out
 
 

@@ -41,7 +41,8 @@ st.subheader("2. 一键更新")
 set_ = autoupdate.load_settings()
 with st.container(border=True):
     c1, c2, c3, c4, c5 = st.columns([2, 1, 1, 1.3, 1.5])
-    backfill = c2.number_input("首次回补交易日数", 5, 500, int(set_["backfill"]), key="backfill")
+    backfill = c2.number_input("首次回补交易日数", 5, 1500, int(set_["backfill"]), key="backfill",
+                               help="日常保持 60 即可。要给「🧮 加权评分」补长历史，用下面「评分用数据」里的深度回补，不要改这里")
     inc_sector = c3.checkbox("含板块个股日线", set_["include_sector"], key="inc_sector")
     inc_cons = c4.checkbox("含成分股日线(免费源慢)", set_["include_cons"], key="inc_cons",
                            help="免费源逐只下载约1800只很慢。配置了 Tushare token 时由「⑥ 本地个股日线」按日批量覆盖，无需勾选")
@@ -90,6 +91,21 @@ if d_cols[0].button("⑦ 全A平均股价（增量补齐最新）", width="stret
     run_job("⑦ 全A平均股价", lambda p: fetchers.download_market_avg(int(backfill), full_history=False, progress=p))
 if d_cols[1].button("⑦ 全A平均股价（历史回补至 2019）", width="stretch"):
     run_job("⑦ 全A平均股价历史回补", lambda p: fetchers.download_market_avg(full_history=True, progress=p))
+
+# ───────────── 3b. 评分用数据 ─────────────
+st.subheader("3b. 评分用数据（「🧮 加权评分」需要长历史）")
+with st.container(border=True):
+    st.caption("百分位用过去 250 个交易日，再加动量窗口和预热，融资融券 / 期指 / ETF份额至少要有 **约 500 个交易日**，建议 750（≈3年）。"
+               "指数 / ETF / 个股日线和外资代理本来就是从 2019 年起的长历史，不用重补。已有的日期自动跳过，可以随时中断、下次接着补。"
+               "Tushare 每分钟 42 次的话，750 天大约 1 小时（融资 1 次 + 期指 2 次 / 天）；这个按钮不会改上面的日常回补天数。")
+    e1, e2 = st.columns(2)
+    deep_days = e1.number_input("深度回补交易日数", 120, 1500, int(config.SCORE["deep_backfill_days"]), step=50, key="deep_days")
+    if e1.button("📚 评分用深度回补（融资融券 / 期指 / ETF份额）", width="stretch"):
+        run_job("评分用深度回补", lambda p: fetchers.deep_backfill(int(deep_days), p))
+    lend_days = e2.number_input("补融券字段：最近多少个交易日", 20, 1500, 260, step=20, key="lend_days",
+                                help="旧数据没有融券三列（余额/余量/卖出量）。融券只用于展示，不进评分，不补也不影响评分")
+    if e2.button("补齐融券字段（只重抓缺融券的日期）", width="stretch"):
+        run_job("补齐融券字段", lambda p: fetchers.refetch_margin_lending(int(lend_days), p))
 
 # ───────────── 4. 自动更新 ─────────────
 st.subheader("4. 自动更新（每个交易日）")

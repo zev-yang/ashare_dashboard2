@@ -11,9 +11,14 @@ import analytics as an
 import config
 import fetchers
 
+# 安全锁：只允许写进 data_demo/。config.py 在没开演示模式时会把日线目录指向你的真实数据，那种情况下绝不能运行本脚本。
+if not config.DEMO or config.DATA_ROOT.name != "data_demo" or config.DATA_ROOT not in config.DAILY_DIR.parents:
+    raise SystemExit(f"拒绝运行：当前数据目录是 {config.DATA_ROOT}、日线目录是 {config.DAILY_DIR}，不是 data_demo/。"
+                     "继续会把随机数写进真实数据。")
+
 rng = np.random.default_rng(7)
-END = pd.Timestamp("2026-11-06")
-DATES = pd.bdate_range(end=END, periods=260)
+END = pd.Timestamp("2026-12-04")
+DATES = pd.bdate_range(end=END, periods=700)      # 评分的百分位窗口是 250 日，演示数据要明显长于它
 MEMBERS = ["中信期货", "国泰君安", "海通期货", "华泰期货", "东证期货", "银河期货", "中信建投", "广发期货",
            "国信期货", "中泰期货", "光大期货", "招商期货", "永安期货", "申银万国", "方正中期", "南华期货",
            "中金财富", "瑞达期货", "兴证期货", "五矿期货"]
@@ -62,8 +67,10 @@ def main():
             cons_rows.append({"index_code": info["code"], "code": code, "name": f"模拟{nm}{j}"})
             bal = 3e8 * np.cumprod(1 + rng.normal(0.001, 0.02, n))
             buy = bal * rng.uniform(0.02, 0.06, n)
+            rq_bal = bal * rng.uniform(0.005, 0.02, n)
             margin_rows.append(pd.DataFrame({"date": DATES, "code": code, "rz_balance": bal, "rz_buy": buy,
-                                             "rz_repay": buy * 0.97}))
+                                             "rz_repay": buy * 0.97, "rq_balance": rq_bal,
+                                             "rq_vol": rq_bal / c, "rq_sell": rq_bal / c * 0.05}))
     fetchers.append_ds("index_cons", pd.DataFrame(cons_rows))
     fetchers.append_ds("margin", pd.concat(margin_rows, ignore_index=True))
 
@@ -99,6 +106,16 @@ def main():
                                       "vol_member": m, "vol": 1000, "vol_chg": 0})
     fetchers.append_ds("cffex_daily", pd.DataFrame(daily_rows))
     fetchers.append_ds("cffex_rank", pd.DataFrame(rank_rows))
+    # 外资代理 / 汇率 / 利率（⑥ 跨境、⑦ 汇率需要）。日期直接用同一个工作日历，随机游走。
+    prox = []
+    for sym, start, vol, beta in (("A50_IDX", 13000, 0.009, 0.8), ("KWEB", 30, 0.02, 0.9), ("HSAHP", 150, 0.006, -0.2),
+                                  ("USDCNH", 7.1, 0.002, -0.2)):
+        c = walk(n, start, vol, mkt, beta)
+        prox.append(pd.DataFrame({"date": DATES, "symbol": sym, "open": c, "high": c, "low": c, "close": c, "volume": 0}))
+    for sym, start in (("US10Y", 4.2), ("CN10Y", 1.8)):
+        c = start + np.cumsum(rng.normal(0, 0.02, n))
+        prox.append(pd.DataFrame({"date": DATES, "symbol": sym, "open": c, "high": c, "low": c, "close": c, "volume": 0}))
+    fetchers.append_ds("proxy_daily", pd.concat(prox, ignore_index=True))
     print("演示数据已生成：", config.DATA_ROOT)
 
 

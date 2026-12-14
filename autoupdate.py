@@ -69,6 +69,8 @@ def should_run(now=None, force=False):
     早间补数据（截止时间之前，且在 morning_start～morning_end 之间，默认 07:00–12:00）：前一交易日的融资融券 / ETF份额
     要到次日早晨才披露，所以这段时间用"严格口径"检查（这两类也必须到前一交易日），落后就更新。"""
     now = pd.Timestamp.now() if now is None else pd.Timestamp(now)
+    if config.DEMO:      # 演示模式的数据全是随机模拟的：绝不能触发联网下载（否则会把真实行情混进演示目录）
+        return False, "演示模式（全部为模拟数据）不自动更新"
     s = load_settings()
     if force:
         return True, "手动强制"
