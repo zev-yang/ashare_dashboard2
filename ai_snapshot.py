@@ -443,6 +443,76 @@ def _market_average(def_codes, asof):
                   rows) if rows else None
 
 
+WEIGHTED_GUIDE = [
+    "A second, independent read of the same seven factors; it is NOT the +1/-1 table. Each factor combines (a) the percentile of its "
+    "current level over the past 250 trading days (level_score, -1..+1) and (b) the percentile of its recent change "
+    "(momentum_score, -1..+1). Factors carry different weights and are summed to a composite in -100..+100, then smoothed over 3 days.",
+    "Horizons: 'short' = 5-10 trading days, 'mid' = 10-30 trading days. This differs from the 1-5d / 5-20d wording of the prompt: use "
+    "'short' for your short-term view and 'mid' for your medium-term view, and say that the horizons differ.",
+    "A verdict turns bullish/bearish only after 3 consecutive days beyond +25/-25 and is released when the composite falls back inside "
+    "+/-10. A composite inside that band is neutral even if its sign is positive: do not call +8 bullish.",
+    "weight_agreement(%) = share of 200 random alternative weight sets that give the same verdict. Below 70 the call depends on the "
+    "weights: say it is fragile. data_coverage(%) below 70 means insufficient data.",
+    "The weights are expert judgment, not fitted, and have not been validated on history yet. Treat this block as a second opinion, "
+    "never more authoritative than the factor tables. When it disagrees with the +1/-1 composite, name the factors responsible "
+    "(contribution_points = points of the composite before smoothing).",
+    "Discount any factor named in cautions (ETF policy-fund event, crowding rule, short history). indicators shows the raw numbers "
+    "behind each factor: if one looks implausible, say so instead of building on it.",
+    "Securities lending (short-selling balance) is display-only and not part of the score.",
+]
+
+
+def _weighted_score(asof, per):
+    """四大指数 × 两个周期的加权评分。和「🧮 加权评分」页签用同一套 score_inputs / score_tables，数字一致。"""
+    import factor_score as fs
+    import score_inputs as si
+    import score_tables as stb
+
+    D = si.build_data(asof=asof)
+    res = si.score_all(D, asof=asof, lag_t1=False)
+    if not res:
+        raise ValueError("没有可评分的指数（缺少指数日线）")
+    cfg = fs.settings()
+    hz = list(cfg["horizons"])
+    old = {nm: c["ov"] for nm, c in per.items() if c.get("ov") is not None and len(c["ov"])}
+    order = {nm: i for i, nm in enumerate(config.INDEXES)}
+    rows = []
+    for h in hz:
+        for _, r in stb.summary_with_notes(res, h, asof, old).iterrows():
+            rows.append([r["指数"], h, r["日期"], r["综合分"], r["5日变化"], r["判断"], _pct(r["权重一致率"]), _pct(r["数据覆盖"]),
+                         r.get("旧综合分(±1平均)"), r.get("旧判断"), r["提示"] or None])
+    rows.sort(key=lambda x: (order.get(x[0], 99), hz.index(x[1])))
+    detail = {}
+    for nm, rs in res.items():
+        per_h = {}
+        for h in hz:
+            lt = rs.latest(h, asof)
+            if not lt:
+                continue
+            d = lt["date"]
+            ft = stb.factor_table(rs, h, d)
+            hist = rs.frame[h].loc[:d].tail(10)
+            per_h[h] = {
+                "factors": _table(
+                    ["factor", "weight(%)", "percentile(0-100)", "level_score", "momentum_score", "factor_score",
+                     "contribution_points", "indicators"],
+                    [[r["因子"], _pct(r["权重"]), _pct(r["综合分位"]), r["水平分"], r["动量分"], r["因子分"], r["贡献(点)"], r["主要指标"]]
+                     for _, r in ft.iterrows()]),
+                "composite_last_10d": _table(
+                    ["date", "composite", "verdict"],
+                    [[i, x["composite"], fs.verdict_text(x["state"], x["run_up"], x["run_dn"], cfg["confirm_days"])]
+                     for i, x in hist.iterrows()]),
+                "cautions": stb.notes(rs, d, h) or None}
+        detail[nm] = per_h
+    return {
+        "how_to_read": WEIGHTED_GUIDE,
+        "horizons": {h: cfg["horizons"][h]["label"] for h in hz},
+        "weights(%)": {h: {fs.NAMES[f]: _pct(w) for f, w in cfg["weights"][h].items()} for h in hz},
+        "summary": _table(["index", "horizon", "date", "composite(-100..100)", "change_5d", "verdict", "weight_agreement(%)",
+                           "data_coverage(%)", "old_pm1_average", "old_verdict", "cautions"], rows),
+        "indices": detail}
+
+
 # ───────────── 组装 ─────────────
 def build(asof=None):
     """返回 (快照文本, 缺失项列表)。四大指数在同一份快照里。"""
@@ -487,6 +557,7 @@ def build(asof=None):
     ctx["fx"] = fx_df
 
     ctx["per"] = {nm: _index_context(nm, info, ctx, notes) for nm, info in config.INDEXES.items()}
+    ws = notes.run("加权评分", lambda: _weighted_score(asof, ctx["per"]))
 
     snap = {
         "scope": "四大指数联合分析：" + "、".join(config.INDEXES),
@@ -498,6 +569,7 @@ def build(asof=None):
         "overview": _table(["index", "close", "day(%)", "week(%)", "month(%)", "5d(%)", "20d(%)"] + FACTORS
                            + ["core_f2_to_f5", "composite", "factors_available", "verdict", "flags"],
                            [_overview_row(nm, c, asof) for nm, c in ctx["per"].items()]),
+        **({"weighted_score": ws} if ws else {}),
         "indices": {nm: notes.run(f"{nm} 明细", lambda nm=nm, info=info: _index_detail(nm, info, ctx["per"][nm], ctx, notes))
                     for nm, info in config.INDEXES.items()},
     }

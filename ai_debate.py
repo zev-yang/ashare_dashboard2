@@ -81,7 +81,8 @@ SCOPE_RULES = """Scope (always applies):
 - Analyse the four indices TOGETHER as one market. Compare large caps with small caps and say where signals confirm or contradict each other across indices.
 - Use all parts of the dataset: the seven factors, the defensive / hedge sector data (banks and other sectors, including single stocks), futures positions, cross-border data, rates and the USD/CNY factor (f7).
 - Give ONE overall conclusion for the market, then a view for each index.
-- Factor scores: +1 bullish for the index, -1 bearish, 0 neutral, null = no data."""
+- Factor scores: +1 bullish for the index, -1 bearish, 0 neutral, null = no data.
+- If the dataset contains `weighted_score`, it is a second, weighted read of the same factors: read its `how_to_read` first. Say where it agrees or disagrees with the +1/-1 table, and call its verdict fragile when `weight_agreement(%)` is below 70 or it lists cautions."""
 
 RISK_STATEMENT = ("All outputs are interpretive analysis of existing quantitative factors only. This multi-AI "
                   "discussion result is NOT investment advice. LLMs may misinterpret factor logic, ignore hidden "
