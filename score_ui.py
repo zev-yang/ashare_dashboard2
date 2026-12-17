@@ -13,6 +13,7 @@ import streamlit as st
 
 import factor_score as fs
 import score_inputs as si
+import score_tables as stb
 from score_tables import (factor_table as _factor_table, fmt_value as _fmt, last_at as _last_at, notes as _notes,
                           summary_with_notes as _summary)
 
@@ -143,6 +144,8 @@ def _method(cfg: dict):
     lines += ["",
               "**限制**",
               "- 权重是判断：历史样本太短，回测定不出各因子的最优权重（5 日 IC 的误差约 ±0.07，30 日约 ±0.17）。命令行 `python score_report.py` 会做更保守的检验（只用来否决，不用来拟合）。",
+              "- 历史检验（2024-07～2026-12，约 590 个交易日，评分覆盖的全部时间）的结论：综合分与之后 5–30 日收益的相关性很弱且不显著，比旧的 ±1 评分好、但没有比等权好；"
+              "「偏空」之后中证500 / 中证1000 反而常有反弹（少数几次行情）。所以把结论当作**当前状态的描述**，不要当作方向预测。",
               "- ④ 的融券余额只展示、不评分：2023 年起的融券限制让历史口径断裂，分位数会误导。③ 里「空单性质」（偏对冲 / 偏投机）是启发式阈值，没有放进评分。",
               "- 此页为实盘口径（ETF 份额、融资融券晚一天披露时沿用前一天的值）；严格历史检验里它们会滞后 1 个交易日。",
               "- 窗口内有效观测不足 250 天的因子标「短历史」，其百分位参考价值有限（在「数据」页做深度回补）。"]
@@ -228,21 +231,23 @@ def render(D: dict, stamp_key, asof, old: dict = None):
     st.dataframe(sty, hide_index=True, width="stretch")
 
     with st.expander("④ 融券（只展示，不进评分）"):
-        g = D.get("mg", {}).get(nm)
-        if si._has(g) and "rq_bal" in g.columns and g["rq_bal"].notna().any():
-            r = g["rq_bal"].dropna()
-            r = r[r.index <= d]
-            cov = g["rq_cov"].dropna().iloc[-1] if "rq_cov" in g.columns and g["rq_cov"].notna().any() else np.nan
+        lv = stb.lending_view(D.get("mg", {}).get(nm), d)
+        if lv is not None:
+            r = lv["series"]
             m1, m2 = st.columns(2)
-            m1.metric("融券余额（成分股合计）", f"{r.iloc[-1]:,.1f} 亿" if len(r) else "—")
-            m2.metric("有融券数据的成分股占比", "—" if cov != cov else f"{cov:.0%}")
+            m1.metric("融券余额（成分股合计）", f"{r.iloc[-1]:,.1f} 亿")
+            m2.metric("有融券余额的成分股占比", "—" if lv["cov_now"] != lv["cov_now"] else f"{lv['cov_now']:.0%}")
+            if lv["hidden"]:
+                st.warning(f"融券余额的覆盖率从 {_fmt('{:.0%}', lv['cov_before'])} 变成了 {_fmt('{:.0%}', lv['cov_now'])}（{lv['since']} 起）："
+                           f"更早的 {lv['hidden']} 天只含部分成分股（免费源的沪市明细没有融券余额），和之后的数不能比，已隐藏。"
+                           "配置 Tushare token 后，到「数据」页点「补齐融券字段」可以补全历史。")
             if len(r) > 1:
                 fig = go.Figure(go.Scatter(x=r.index, y=r, line=dict(color="#9467bd", width=1.6)))
                 fig.update_layout(height=240, margin=dict(t=30, b=10), title="融券余额（亿元）")
                 st.plotly_chart(fig, width="stretch")
             st.caption("2023 年起融券门槛、转融通等限制反复收紧，历史口径不连续，所以只展示、不进评分。")
         else:
-            st.info("本地缓存里没有融券字段。到「数据」页「3b. 评分用数据」点「补齐融券字段」即可（只重抓缺融券的日期）。")
+            st.info("本地缓存里没有融券余额。到「数据」页「3b. 评分用数据」点「补齐融券字段」即可（只重抓缺融券的日期）。")
 
     with st.expander("数据覆盖：各因子从哪天起有分、窗口内有多少观测"):
         hs = fs.history_summary(res, h)

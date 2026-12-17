@@ -25,6 +25,7 @@ import pandas as pd
 import factor_score as fs
 import score_eval as ev
 import score_inputs as si
+import score_tables as stb
 
 HNAME = {"short": "短期（5–10 日）", "mid": "中期（10–30 日）"}
 
@@ -55,7 +56,9 @@ def data_coverage(D: dict) -> pd.DataFrame:
         add(f"融资余额 {nm}", g["bal"] if si._has(g) and "bal" in g.columns else None)
         if si._has(g) and "rq_bal" in g.columns:
             cov = g["rq_cov"].dropna().iloc[-1] if "rq_cov" in g.columns and g["rq_cov"].notna().any() else np.nan
-            add(f"融券余额 {nm}", g["rq_bal"], f"仅展示，不评分；最新覆盖 {cov:.0%}" if cov == cov else "仅展示，不评分")
+            lv = stb.lending_view(g, g.index.max())
+            brk = f"；覆盖率 {lv['cov_before']:.0%} → {lv['cov_now']:.0%}（{lv['since']} 起），更早 {lv['hidden']} 天只含部分成分股、不可比" if lv and lv["hidden"] else ""
+            add(f"融券余额 {nm}", g["rq_bal"], (f"仅展示，不评分；最新覆盖 {cov:.0%}" if cov == cov else "仅展示，不评分") + brk)
         t = D.get("rank_tot", {}).get(nm)
         add(f"期指前20席持仓 {nm}", t["net"] if si._has(t) else None)
         b = D.get("basis", {}).get(nm)

@@ -71,3 +71,27 @@ def factor_table(res: fs.IndexScore, h: str, d) -> pd.DataFrame:
                      "水平分": res.level.at[d, f], "动量分": res.mom[h].at[d, f], "因子分": res.scores[h].at[d, f],
                      "贡献(点)": res.contrib[h].at[d, f]})
     return pd.DataFrame(rows)
+
+
+def lending_view(g, d, ok_ratio: float = 0.9):
+    """融券余额的展示数据（只展示，不进评分）。覆盖率 = 当天有融券余额的成分股占比；覆盖率变过的话，前后的数不能放在一起比
+    （免费源的沪市明细没有融券余额：换成 Tushare 之后，同一批成分股的合计会突然翻几倍）。
+    以最新覆盖率为准，只保留"最新往前连续覆盖率 ≥ 最新的 ok_ratio"的那一段。
+    返回 dict(series, hidden, since, cov_now, cov_before)；没有融券余额时返回 None。"""
+    if g is None or not hasattr(g, "columns") or "rq_bal" not in g.columns:
+        return None
+    r = g["rq_bal"].dropna()
+    r = r[r.index <= d]
+    if r.empty:
+        return None
+    cov = g["rq_cov"].reindex(r.index) if "rq_cov" in g.columns else pd.Series(np.nan, index=r.index)
+    now = cov.dropna().iloc[-1] if cov.notna().any() else np.nan
+    out = {"series": r, "hidden": 0, "since": None, "cov_now": now, "cov_before": np.nan}
+    if now != now or now <= 0:
+        return out
+    bad = np.flatnonzero(~(cov >= now * ok_ratio).to_numpy())
+    start = int(bad[-1]) + 1 if bad.size else 0
+    if start:
+        out.update(series=r.iloc[start:], hidden=start, since=r.index[start].date(),
+                   cov_before=cov.iloc[start - 1])
+    return out

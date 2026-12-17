@@ -103,7 +103,7 @@ with st.container(border=True):
     if e1.button("📚 评分用深度回补（融资融券 / 期指 / ETF份额）", width="stretch"):
         run_job("评分用深度回补", lambda p: fetchers.deep_backfill(int(deep_days), p))
     lend_days = e2.number_input("补融券字段：最近多少个交易日", 20, 1500, 260, step=20, key="lend_days",
-                                help="旧数据没有融券三列（余额/余量/卖出量）。融券只用于展示，不进评分，不补也不影响评分")
+                                help="旧数据没有融券三列（余额/余量/卖出量），或只含深市的融券余额（免费源的沪市明细没有余额，要有 Tushare token 才补得全）。融券只用于展示，不进评分，不补也不影响评分")
     if e2.button("补齐融券字段（只重抓缺融券的日期）", width="stretch"):
         run_job("补齐融券字段", lambda p: fetchers.refetch_margin_lending(int(lend_days), p))
 

@@ -567,14 +567,31 @@ def download_futures(backfill_days=60, progress=None) -> list:
     return log
 
 
+RQ_FULL = 0.8     # 一天里有融资余额的行中，至少这么多有融券余额，才算这一天的融券数据"齐"
+
+
 def refetch_margin_lending(days: int = 260, progress=None) -> list:
-    """旧的融资融券数据没有融券三列：把最近 N 个交易日里「融券列全空」的日期重抓一遍并覆盖。
-    已经有融券数据的日期不重复抓；抓不到的日期保留旧数据（融资部分不受影响）。"""
+    """补齐融券字段：把最近 N 个交易日里「融券余额不全」的日期重抓一遍并覆盖；抓不到的日期保留旧数据（融资部分不受影响）。
+    免费源的沪市明细只有融券余量、没有余额（金额），所以只靠免费源下载的日期，沪市成分股的融券余额是空的
+    （上证50 整个为空，沪深300 只有深市那 4 成）；Tushare 的明细两个交易所都有余额。
+    有 Tushare 时：当天有融资余额的行里融券余额占比不到 80% 的日期都重抓；
+    没有 Tushare 时：沪市的余额补不出来，只重抓完全没有融券列的日期，并提示还有多少天只含深市（避免每次白抓几百天）。"""
     df = read_ds("margin")
     if df.empty:
         return ["margin: 本地还没有融资融券数据，请先点「① 融资融券」"]
-    has_rq = df[["rq_balance", "rq_vol"]].notna().any(axis=1).groupby(df["date"]).any()
-    need = [d for d in has_rq.index[-int(days):] if not has_rq[d]]
+    rows = df[df["rz_balance"].notna()]
+    full = rows["rq_balance"].notna().groupby(rows["date"]).mean()                    # 当天有融券余额的行占比
+    any_rq = df[["rq_balance", "rq_vol"]].notna().any(axis=1).groupby(df["date"]).any()
+    recent = list(any_rq.index[-int(days):])
+    incomplete = [d for d in recent if full.get(d, 1.0) < RQ_FULL]
+    note = []
+    if "tushare" in _sources():
+        need = incomplete
+    else:
+        need = [d for d in recent if not any_rq[d]]
+        partial = [d for d in incomplete if any_rq[d]]
+        if partial:
+            note = [f"  另有 {len(partial)} 天只含深市的融券余额（免费源的沪市明细没有融券余额）；配置 Tushare token 后再点一次可补全"]
     sink, ok, fail, log = _BatchWriter("margin"), 0, 0, []
     try:
         for i, d in enumerate(need):
@@ -588,7 +605,7 @@ def refetch_margin_lending(days: int = 260, progress=None) -> list:
                 progress((i + 1) / max(len(need), 1), f"融券字段 {pd.Timestamp(d).date()}")
     finally:
         sink.flush()
-    return [f"margin 融券字段：最近 {int(days)} 个交易日里需要补 {len(need)} 天，成功 {ok} 天，失败 {fail} 天"] + log
+    return [f"margin 融券字段：最近 {int(days)} 个交易日里需要补 {len(need)} 天，成功 {ok} 天，失败 {fail} 天"] + log + note
 
 
 def deep_backfill(days: int = None, progress=None) -> list:

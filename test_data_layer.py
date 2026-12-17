@@ -118,6 +118,58 @@ def test_refetch_margin_lending_only_asks_for_days_without_it(cache, monkeypatch
     assert fetchers.refetch_margin_lending(days=10)[0].endswith("成功 0 天，失败 0 天") and asked == []
 
 
+def sh_sz_rows(day):
+    """免费源下载的样子：沪市（600000）有融券余量但没有余额，深市（000001）三列都有。"""
+    d = margin_rows(day)
+    d.loc[d["code"] == "600000", "rq_balance"] = np.nan
+    return d
+
+
+def test_refetch_margin_lending_with_tushare_repairs_days_that_only_have_shenzhen_balances(cache, monkeypatch):
+    days = pd.bdate_range("2026-01-05", periods=4)
+    fetchers.append_ds("margin", pd.concat([sh_sz_rows(d) for d in days[:3]] + [margin_rows(days[3])], ignore_index=True))
+    monkeypatch.setattr(fetchers.tsrc, "available", lambda: True)
+    monkeypatch.setattr(fetchers.config, "SOURCE", "auto", raising=False)
+    asked = []
+    monkeypatch.setitem(fetchers.FETCHERS, "margin", lambda d: asked.append(d) or margin_rows(d))
+    log = fetchers.refetch_margin_lending(days=10)
+    assert asked == list(days[:3]) and "需要补 3 天，成功 3 天" in log[0]     # 有 rq_vol 也不算"齐"：看的是融券余额的覆盖
+    assert fetchers.read_ds("margin")["rq_balance"].notna().all()
+    asked.clear()
+    assert fetchers.refetch_margin_lending(days=10)[0].endswith("成功 0 天，失败 0 天") and asked == []
+
+
+def test_refetch_margin_lending_without_tushare_does_not_retry_days_it_cannot_fix(cache, monkeypatch):
+    days = pd.bdate_range("2026-01-05", periods=4)
+    fetchers.append_ds("margin", pd.concat([margin_rows(days[0], lending=False)] + [sh_sz_rows(d) for d in days[1:]], ignore_index=True))
+    monkeypatch.setattr(fetchers.tsrc, "available", lambda: False)
+    monkeypatch.setattr(fetchers.config, "SOURCE", "auto", raising=False)
+    asked = []
+    monkeypatch.setitem(fetchers.FETCHERS, "margin", lambda d: asked.append(d) or sh_sz_rows(d))
+    log = fetchers.refetch_margin_lending(days=10)
+    assert asked == [days[0]] and "需要补 1 天" in log[0]                    # 完全没有融券列的那天，免费源至少能补深市
+    assert any("另有 3 天只含深市" in x and "Tushare" in x for x in log)
+
+
+def test_lending_view_hides_days_before_the_coverage_changed():
+    import score_tables as stb
+    idx = pd.bdate_range("2026-01-05", periods=40)
+    g = pd.DataFrame({"rq_bal": np.r_[np.full(30, 50.0), np.full(10, 128.0)], "rq_cov": np.r_[np.full(30, 0.37), np.full(10, 1.0)]}, index=idx)
+    v = stb.lending_view(g, idx[-1])
+    assert v["hidden"] == 30 and len(v["series"]) == 10 and v["series"].eq(128.0).all()
+    assert v["since"] == idx[30].date() and v["cov_before"] == 0.37 and v["cov_now"] == 1.0
+    early = stb.lending_view(g, idx[20])                                      # 选到更早的日期：那时覆盖率没变过，不隐藏
+    assert early["hidden"] == 0 and len(early["series"]) == 21
+    steady = stb.lending_view(g.assign(rq_cov=0.94), idx[-1])                 # 覆盖率一直是 94%（有些成分股本来就没有融券）：不隐藏
+    assert steady["hidden"] == 0 and len(steady["series"]) == 40
+    wobble = stb.lending_view(g.assign(rq_cov=np.r_[np.full(30, 0.95), np.full(10, 1.0)]), idx[-1])
+    assert wobble["hidden"] == 0                                              # 95% → 100%：在 90% 容差内
+    nocov = stb.lending_view(g.drop(columns="rq_cov"), idx[-1])
+    assert nocov["hidden"] == 0 and len(nocov["series"]) == 40
+    assert stb.lending_view(g.drop(columns="rq_bal"), idx[-1]) is None and stb.lending_view(None, idx[-1]) is None
+    assert stb.lending_view(g.assign(rq_bal=np.nan), idx[-1]) is None
+
+
 def test_refetch_margin_lending_without_any_margin_data(cache):
     assert "还没有" in fetchers.refetch_margin_lending(5)[0]
 
