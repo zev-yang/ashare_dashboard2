@@ -171,6 +171,23 @@ def _run(args, env_extra=None, cwd=ROOT):
     return subprocess.run([sys.executable, "-W", "ignore", *args], cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=600)
 
 
+def test_tail_diagnostics_lists_raw_aggregates_and_flags_frozen_etf_shares(rep):
+    _, D = rep
+    flow = D["flow"].copy()
+    flow.iloc[-5:, flow.columns.get_loc("510300")] = 0.0              # 份额数据停更：这只 ETF 最近 5 天净申购恰好都是 0
+    g = D["mg"]["沪深300"].copy()
+    g["rq_bal"], g["rq_cov"] = np.linspace(40, 50, len(g)), 1.0
+    out = sr.tail_diagnostics(dict(D, flow=flow, mg=dict(D["mg"], **{"沪深300": g})), names=["沪深300"], n=4)
+    assert out.startswith("## 排查") and "### 沪深300" in out and "### 上证50" not in out
+    assert "**② ETF（1 只）**" in out and "最近 5 个交易日份额完全没变的 ETF：1/1 只（510300）" in out
+    assert "近 20 日净申购绝对值最大的 3 只（亿）：510300" in out
+    assert "20日净申购/规模" in out and "融券余额(亿)" in out and "融券覆盖" in out
+    assert out.count("| 20") >= 8                                         # ETF 表 4 行 + 融资融券表 4 行（日期以 20 开头）
+    assert "融券余额：最后一个有值的日期" in out
+    empty = sr.tail_diagnostics(dict(D, flow=None, aum=None, mg={}), names=["沪深300"], n=3)
+    assert "**② ETF**：没有数据" in empty and "**④ 融资 / 融券**：没有数据" in empty
+
+
 def test_cli_end_to_end_on_demo_data(tmp_path):
     gen = _run(["make_demo_data.py"])
     assert gen.returncode == 0, gen.stdout + gen.stderr
@@ -181,8 +198,9 @@ def test_cli_end_to_end_on_demo_data(tmp_path):
     assert len(md) == 1 and len(js) == 1 and md[0].stem == js[0].stem
     assert "## 1. 数据覆盖" in md[0].read_text(encoding="utf-8")
     json.loads(js[0].read_text(encoding="utf-8"))
-    only = _run(["score_report.py", "--paste-only", "--index", "沪深300", "--asof", "2026-06-30"])
+    only = _run(["score_report.py", "--paste-only", "--index", "沪深300", "--asof", "2026-06-30", "--tail", "5"])
     assert only.returncode == 0, only.stdout + only.stderr
+    assert "## 排查：最近 5 个交易日" in only.stdout and "### 沪深300" in only.stdout.split("## 排查")[1]
     assert "截止 2026-06-30" in only.stdout and "上证50" not in only.stdout.split("### 0.3")[1].split("## 1.")[0]
     nolag = _run(["score_report.py", "--paste-only", "--no-lag"])
     assert nolag.returncode == 0 and "未**滞后" in nolag.stdout

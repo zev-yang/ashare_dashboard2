@@ -3,6 +3,7 @@
 用法（在项目目录；建议先在网页「数据」页做过「评分用深度回补」，历史越长越有参考价值）
     python score_report.py                      全部指数；完整报告写到 data/score_report/，并打印摘要
     python score_report.py --paste-only         只打印摘要，不写文件
+    python score_report.py --tail 15            另外打印 ② ETF 和 ④ 融资融券 / 融券最近 15 个交易日的原始汇总数（排查数字时用）
     python score_report.py --asof 2026-11-30    截止到某一天（之后的数据一律不用）
     python score_report.py --index 沪深300 --index 中证500
     python score_report.py --no-lag             ETF / 融资融券不滞后一天（偏乐观，只做对照）
@@ -358,6 +359,61 @@ def to_json(rep: dict) -> str:
     return json.dumps(_clean(rep), ensure_ascii=False, indent=1)
 
 
+# ───────────── 排查用：最近几天的原始汇总数 ─────────────
+def tail_diagnostics(D: dict, names=None, n: int = 15) -> str:
+    """② ETF、④ 融资 / 融券最近 n 个交易日的汇总数（组合计，亿元；不含行情）。数字对不上时，贴这一段就能看出是数据问题还是计算问题。
+    ETF 另列：最近 5 个交易日份额完全没变的只数（份额数据停更时，净申购会被算成 0）、近 20 日净申购贡献最大的 3 只。"""
+    L = ["## 排查：最近 %d 个交易日的原始汇总数" % n, ""]
+    flow, aum = D.get("flow"), D.get("aum")
+    for nm in (names or list(D["indexes"])):
+        L += [f"### {nm}", ""]
+        codes = [c for c in D.get("etf_groups", {}).get(nm, []) if si._has(flow) and c in flow.columns]
+        if codes:
+            f = flow[codes].sum(axis=1, min_count=1)
+            a = aum[codes].sum(axis=1, min_count=1)
+            a_al = a.reindex(a.index.union(f.index)).sort_index().ffill().reindex(f.index)
+            n5 = f.rolling(5, min_periods=5).sum() / a_al.shift(5).where(lambda x: x > 0)
+            n20 = f.rolling(20, min_periods=20).sum() / a_al.shift(20).where(lambda x: x > 0)
+            t = pd.DataFrame({"日期": f.index.date, "净申购(亿)": f.round(2), "规模(亿)": a_al.round(1),
+                              "5日净申购/规模": n5.map(lambda v: "" if v != v else f"{v:+.2%}"),
+                              "20日净申购/规模": n20.map(lambda v: "" if v != v else f"{v:+.2%}")}).tail(n)
+            L.append(f"**② ETF（{len(codes)} 只）**")
+            L += md_table(_df_rows(t))
+            fl = flow[codes].tail(5)
+            frozen = [c for c in codes if fl[c].notna().any() and (fl[c].fillna(0) == 0).all()]
+            L.append("")
+            L.append(f"- 最近 5 个交易日份额完全没变的 ETF：{len(frozen)}/{len(codes)} 只" + (f"（{', '.join(frozen)}）" if frozen else ""))
+            top = flow[codes].tail(20).sum().sort_values(key=lambda x: -x.abs()).head(3)
+            L.append("- 近 20 日净申购绝对值最大的 3 只（亿）：" + "，".join(f"{c} {v:+.1f}" for c, v in top.items()))
+            L.append(f"- 份额数据最后一个日期：{flow[codes].dropna(how='all').index[-1].date()}")
+        else:
+            L.append("**② ETF**：没有数据")
+        L.append("")
+        g = D.get("mg", {}).get(nm)
+        if si._has(g):
+            cols = [c for c in ("ratio", "bal", "rq_bal", "rq_cov") if c in g.columns]
+            t = g[cols].tail(n).copy()
+            t.insert(0, "日期", t.index.date)
+            t = t.rename(columns={"ratio": "融资买入占比", "bal": "融资余额(亿)", "rq_bal": "融券余额(亿)", "rq_cov": "融券覆盖"})
+            for c, fmt in (("融资买入占比", "{:.2%}"), ("融券覆盖", "{:.0%}")):
+                if c in t.columns:
+                    t[c] = t[c].map(lambda v, fmt=fmt: "" if v != v else fmt.format(v))
+            for c in ("融资余额(亿)", "融券余额(亿)"):
+                if c in t.columns:
+                    t[c] = t[c].round(1)
+            L.append("**④ 融资 / 融券**")
+            L += md_table(_df_rows(t))
+            if "rq_bal" in g.columns:
+                r = g["rq_bal"].dropna()
+                L.append("")
+                L.append(f"- 融券余额：最后一个有值的日期 {r.index[-1].date() if len(r) else '—'}，最近 60 个有值日的最大 / 最小 "
+                         f"{(r.tail(60).max() if len(r) else float('nan')):.1f} / {(r.tail(60).min() if len(r) else float('nan')):.1f} 亿")
+        else:
+            L.append("**④ 融资 / 融券**：没有数据")
+        L.append("")
+    return "\n".join(L)
+
+
 # ───────────── 命令行 ─────────────
 def _parse(argv=None):
     p = argparse.ArgumentParser(description="加权评分检验报告（只输出汇总统计）")
@@ -367,6 +423,7 @@ def _parse(argv=None):
     p.add_argument("--blocks", type=int, default=3, help="把样本分成几段看方向是否稳定（默认 3）")
     p.add_argument("--out", help="输出目录，默认 data/score_report/")
     p.add_argument("--paste-only", action="store_true", help="只打印可粘贴的摘要，不写文件")
+    p.add_argument("--tail", type=int, metavar="N", help="另外打印 ② ETF、④ 融资 / 融券最近 N 个交易日的原始汇总数，用来排查数字")
     return p.parse_args(argv)
 
 
@@ -409,6 +466,9 @@ def main(argv=None) -> int:
         print(f"完整报告已写入：{out / (stem + '.md')}（以及同名 .json）\n")
     print("=" * 30 + " 可粘贴摘要（只有汇总统计，没有行情数据） " + "=" * 30)
     print(render_markdown(rep, compact=True))
+    if args.tail:
+        print()
+        print(tail_diagnostics(D, names=names, n=max(1, min(args.tail, 60))))
     return 0
 
 
