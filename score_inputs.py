@@ -108,7 +108,9 @@ def f1_components(D: dict, asof=None) -> list:
 
 def f2_components(D: dict, nm: str, asof=None, cfg: dict = None):
     """② ETF 资金：5 日、20 日净申购 ÷ 期初规模，各占一半。返回 (状态序列列表, 政策资金事件标记)。
-    5 日净申购/规模绝对值 ≥ cfg["etf_extreme"]（默认 3%）视为护盘 / 清仓等极端事件，不当作普通资金信号。"""
+    5 日净申购/规模绝对值 ≥ cfg["etf_extreme"]（默认 3%）视为护盘 / 清仓等极端事件，不当作普通资金信号。
+    同一笔资金会留在 20 日净申购里近 20 天，所以标记从最后一次极端读数起再延续 cfg["etf_extreme_hold"]（默认 20）个交易日，
+    否则 5 日读数一平静，② 就会把还装在 20 日里的那笔事件资金当成普通的大幅流入。"""
     cfg = fs.settings(cfg)
     flow, aum = D.get("flow"), D.get("aum")
     cols = [c for c in D.get("etf_groups", {}).get(nm, []) if _has(flow) and c in flow.columns and _has(aum) and c in aum.columns]
@@ -127,6 +129,9 @@ def f2_components(D: dict, nm: str, asof=None, cfg: dict = None):
         if k == 5:
             n5 = norm
     ext = (n5.abs() >= cfg["etf_extreme"]).where(n5.notna(), False)
+    hold = int(cfg.get("etf_extreme_hold", 20))
+    if hold > 1:
+        ext = ext.astype(int).rolling(hold, min_periods=1).max().astype(bool)
     return comps, ext
 
 

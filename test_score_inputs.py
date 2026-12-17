@@ -193,6 +193,29 @@ def test_f2_normalises_by_opening_aum_and_flags_policy_events():
     assert not _res(D2).flags["etf_extreme"].iloc[-1]
 
 
+def test_f2_event_stays_flagged_while_it_is_inside_the_20_day_window():
+    """5 日净申购只在事件发生后的 5 天里"极端"，但同一笔资金会留在 20 日净申购里近 20 天。
+    只标 5 天的话，事件过去 6 天后 ② 又会按"普通大幅流入"满额计分（实盘截图里 20 日 +31%、5 日 -0.01% 就是这种状态）。"""
+    D = with_f2(base_D(), 0)
+    r = _rng(20)
+    f = pd.Series(r.normal(0, 0.15, N), index=CAL)
+    f.iloc[-40:-32] += 1.2                                          # 一波 8 天的大额流入，之后恢复平静
+    D = dict(D, flow=pd.DataFrame({"510300": f, "510050": f * 0.5}))
+    comps, ext = si.f2_components(D, "沪深300")
+    n5, n20 = comps[0].s, comps[1].s
+    last_hit = n5.index[(n5.abs() >= 0.03).to_numpy()][-1]
+    pos = CAL.get_loc(last_hit)
+    probe = pos + 8                                                  # 事件的 5 日窗口早已过去
+    assert abs(n5.iloc[probe]) < 0.03 and n20.iloc[probe] > 0.03     # 5 日已经平静，20 日里还装着这笔资金
+    assert ext.iloc[pos:pos + 20].all() and not ext.iloc[pos + 20]   # 标记持续 20 个交易日，第 21 天解除
+    res = _res(D)
+    assert res.flags["etf_extreme"].iloc[probe]
+    assert res.scores["short"]["f2"].iloc[probe] == 0.0
+    assert res.raw_scores["short"]["f2"].iloc[probe] != 0.0          # 不处理的话它会按普通信号计分
+    old = _res(D, cfg={"etf_extreme_hold": 1})                       # 旧行为：只标 5 日窗口
+    assert not old.flags["etf_extreme"].iloc[probe] and old.scores["short"]["f2"].iloc[probe] != 0.0
+
+
 def test_f2_tolerates_one_missing_day_but_not_a_big_hole():
     D = with_f2(base_D(), 0)
     flow = D["flow"].copy()
