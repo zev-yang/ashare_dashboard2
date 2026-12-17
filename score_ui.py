@@ -13,6 +13,8 @@ import streamlit as st
 
 import factor_score as fs
 import score_inputs as si
+from score_tables import (factor_table as _factor_table, fmt_value as _fmt, last_at as _last_at, notes as _notes,
+                          summary_with_notes as _summary)
 
 UP, DOWN, GREY = "#d62728", "#2ca02c", "#888888"      # 红涨绿跌
 WIN = {"近120日": 120, "近1年(250日)": 250, "近3年(750日)": 750, "全部": 0}
@@ -35,54 +37,6 @@ def _verdict_col(v) -> str:
     return f"color:{UP};font-weight:600" if s.startswith("偏多") else (f"color:{DOWN};font-weight:600" if s.startswith("偏空") else "")
 
 
-def _last_at(s: pd.Series, d, max_back: int = 7):
-    """某序列在 d 当天或之前最近一个有效值：(值, 日期)。离 d 超过 max_back 个自然日视为没有。"""
-    if s is None or not len(s):
-        return np.nan, None
-    s = s[s.index <= d].dropna()
-    if s.empty or (d - s.index[-1]).days > max_back:
-        return np.nan, None
-    return s.iloc[-1], s.index[-1]
-
-
-def _fmt(fmt: str, v) -> str:
-    return "—" if v is None or v != v else fmt.format(v)
-
-
-def _notes(res: fs.IndexScore, d, h: str) -> list:
-    out = []
-    fl = res.flags.loc[d] if d in res.flags.index else None
-    if fl is not None:
-        if fl["etf_extreme"]:
-            out.append("② ETF 极端申赎（疑似护盘/清仓），② 记 0")
-        if fl["f1_crowd"]:
-            out.append("① 防御拥挤（相对强弱分位 ≤20%），水平分回升")
-        if fl["f4_crowd"]:
-            out.append("④ 融资拥挤（买入占比分位 ≥80%），水平分回落")
-    hs = fs.history_summary(res, h)
-    short = [r["因子"] for _, r in hs.iterrows() if r["短历史"]]
-    if short:
-        out.append(f"短历史（窗口内观测不足 {res.cfg['window']} 天）：{'、'.join(short)}")
-    return out
-
-
-def _summary(results: dict, h: str, asof, old) -> pd.DataFrame:
-    t = si.summary_table(results, h, asof, old=old)
-    if t.empty:
-        return t
-    notes = []
-    for _, r in t.iterrows():
-        res, n = results[r["指数"]], []
-        if r["数据覆盖"] == r["数据覆盖"] and r["数据覆盖"] < res.cfg["min_weight_share"]:
-            n.append("数据不足")
-        if r["权重一致率"] == r["权重一致率"] and r["权重一致率"] < 0.7:
-            n.append("结论依赖权重")
-        n += [x.split("（")[0] for x in _notes(res, pd.Timestamp(r["日期"]), h)]
-        notes.append("；".join(n))
-    t["提示"] = notes
-    return t
-
-
 def _show_summary(t: pd.DataFrame):
     cols = [c for c in ("指数", "日期", "综合分", "5日变化", "判断", "权重一致率", "数据覆盖", "旧综合分(±1平均)", "旧判断", "提示") if c in t.columns]
     d = t[cols].copy()
@@ -93,23 +47,6 @@ def _show_summary(t: pd.DataFrame):
     sty = sty.apply(lambda col: [_verdict_col(v) for v in col], subset=["判断"])
     st.dataframe(sty, hide_index=True, width="stretch",
                  column_config={"提示": st.column_config.TextColumn("提示", width="large")} if "提示" in d.columns else None)
-
-
-def _factor_table(res: fs.IndexScore, h: str, d) -> pd.DataFrame:
-    rows = []
-    for f in res.applicable:
-        parts = res.parts.get(f, [])
-        vals = []
-        for p in parts:
-            v, vd = _last_at(p["show"], d)
-            vals.append(f"{p['name']} {_fmt(p['fmt'], v)}")
-        pcts = [(p["w"], _last_at(p["p"], d)[0]) for p in parts]
-        pcts = [(w, x) for w, x in pcts if x == x]
-        pc = sum(w * x for w, x in pcts) / sum(w for w, _ in pcts) if pcts else np.nan
-        rows.append({"因子": fs.NAMES[f], "权重": res.weights[h][f], "主要指标": "｜".join(vals) if vals else "无数据", "综合分位": pc,
-                     "水平分": res.level.at[d, f], "动量分": res.mom[h].at[d, f], "因子分": res.scores[h].at[d, f],
-                     "贡献(点)": res.contrib[h].at[d, f]})
-    return pd.DataFrame(rows)
 
 
 def _component_table(res: fs.IndexScore, h: str, d) -> pd.DataFrame:
@@ -197,7 +134,7 @@ def _method(cfg: dict):
              "3. **动量分**：指标近期变化（短期用 5、10 日，中期用 10、30 日，权重 6:4）在过去一年里的百分位 → -1~+1。",
              "4. **因子分** = 水平占比 × 水平分 + (1 − 水平占比) × 动量分；各因子再按自己过去一年的波动幅度做均衡，让名义权重等于实际影响。",
              f"5. **综合分** = Σ 权重 × 因子分 × 100，再做 {cfg['ema_span']} 日指数平滑；有数据的权重不到 {cfg['min_weight_share']:.0%} 时显示「数据不足」。上证50 不计 ①⑥（与防御板块 / 跨境成分重合），其余权重重新归一。",
-             f"6. **结论**：连续 {cfg['confirm_days']} 天超过 +{cfg['enter']} 才确认偏多，回落到 +{cfg['exit']} 以下才解除（偏空对称）；② 的 5 日净申购 / 规模绝对值 ≥ {cfg['etf_extreme']:.0%} 视为护盘 / 清仓事件，② 当日记 0。",
+             f"6. **结论**：连续 {cfg['confirm_days']} 天超过 +{cfg['enter']} 才确认偏多，回落到 +{cfg['exit']} 以下才解除（偏空对称）；② 的 5 日净申购 / 规模绝对值 ≥ {cfg['etf_extreme']:.0%} 视为护盘 / 清仓事件；这笔资金会留在 20 日净申购里，所以从最后一次极端读数起 {cfg.get('etf_extreme_hold', 20)} 个交易日内 ② 都记 0。",
              "7. **权重一致率**：随机换 200 组权重（每个 5%~30%），结论与默认权重一致的比例。", "",
              "**权重（判断，不是拟合结果）**", "",
              "| 因子 | " + " | ".join(cfg["horizons"][h]["label"] for h in cfg["horizons"]) + " | 水平占比 |", "|---|" + "---|" * (len(cfg["horizons"]) + 1)]
