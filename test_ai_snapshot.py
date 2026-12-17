@@ -58,7 +58,7 @@ def test_snapshot_carries_weighted_score_next_to_the_old_overview(out):
     ws = snap["weighted_score"]
     assert set(ws) == {"how_to_read", "horizons", "weights(%)", "summary", "indices"}
     assert any("NOT the +1/-1 table" in t for t in ws["how_to_read"])
-    assert any("not been validated" in t for t in ws["how_to_read"])
+    assert any("not fitted" in t and "did not beat equal weights" in t and "not as a forecast" in t for t in ws["how_to_read"])
     assert set(ws["horizons"]) == {"short", "mid"} and "5–10" in ws["horizons"]["short"] and "10–30" in ws["horizons"]["mid"]
     for h, w in ws["weights(%)"].items():
         assert sum(w.values()) == pytest.approx(100.0, abs=0.01) and len(w) == 7

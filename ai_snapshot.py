@@ -453,8 +453,13 @@ WEIGHTED_GUIDE = [
     "+/-10. A composite inside that band is neutral even if its sign is positive: do not call +8 bullish.",
     "weight_agreement(%) = share of 200 random alternative weight sets that give the same verdict. Below 70 the call depends on the "
     "weights: say it is fragile. data_coverage(%) below 70 means insufficient data.",
-    "The weights are expert judgment, not fitted, and have not been validated on history yet. Treat this block as a second opinion, "
-    "never more authoritative than the factor tables. When it disagrees with the +1/-1 composite, name the factors responsible "
+    "The weights are expert judgment, not fitted. A history check over 2024-07..2026-12 (about 590 trading days, run 2026-12-16) "
+    "found: the composite's rank correlation with the following 5-30 day returns was weakly positive for CSI 300 / CSI 500 / "
+    "CSI 1000 (about +0.06 to +0.18) and about zero or slightly negative for SSE 50, none of it statistically significant; it beat "
+    "the old +1/-1 score but did not beat equal weights; and the verdict buckets did not separate outcomes (bearish verdicts on "
+    "CSI 500 / CSI 1000 were often followed by rebounds, bullish ones were no better than average, over only a few episodes). "
+    "So read a verdict as a description of the current state, not as a forecast. Treat this block as a second opinion, never more "
+    "authoritative than the factor tables. When it disagrees with the +1/-1 composite, name the factors responsible "
     "(contribution_points = points of the composite before smoothing).",
     "Discount any factor named in cautions (ETF policy-fund event, crowding rule, short history). indicators shows the raw numbers "
     "behind each factor: if one looks implausible, say so instead of building on it.",
