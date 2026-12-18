@@ -11,9 +11,9 @@
      前提是浏览器标签页没关、电脑没睡眠（浏览器休眠/丢弃标签页会停止检查）。首次打开页面也会立刻检查一次。
   2. 网页关着也想每天更新：用 Windows 计划任务运行 `auto_update.py`（工作日 18:00，非交易日/已最新自动跳过）。
      创建命令：`python auto_update.py --print-schtasks` 打印后复制到 PowerShell 执行；手动试跑 `python auto_update.py --force`。
-     计划任务读不到终端环境变量，token 请在数据页「保存到本地文件」。
+     计划任务读不到终端环境变量，token 请放在 `E:\ashare_data\daily\token` 文件里（或在数据页「保存到本地文件」）。
   2b. **早间补数据**：融资融券、ETF份额要到次日早晨（约 08:30–09:00）才披露，所以收盘当晚这两类通常还是前一天的，页面顶部会用黄色条明确标出「不是最新」。再用一个计划任务 `AStockMorningUpdate`（每个工作日 07:00 起每 30 分钟一次，到 12:00），只补这两类，数据齐了自动跳过；创建命令同样由 `python auto_update.py --print-schtasks` 打印（第二条）。
-  3. 所有更新（手动、自动、计划任务）都会记录到 `data/cache/logs/update.log`，数据页可看。
+  3. 所有更新（手动、自动、计划任务）都会记录到 `E:\ashare_data\daily\cache\logs\update.log`，数据页可看。
 - 融资/ETF份额披露常晚一天，新鲜度判断里允许这两类落后 1 个交易日。
 
 ## 1. 安装与启动（Windows / Anaconda PowerShell）
@@ -46,7 +46,7 @@ streamlit run app.py
 要点：
 - **颗粒度对齐**：所有"按日"数据都以交易日历为准逐日抓取，只抓交易日，已有的日期不重复抓；再次点击只做增量（并往前补 10 个交易日的漏洞）。
 - 侧边栏 **「数据对齐检查」** 以沪深300日线为基准，列出每个数据集的缺失日期、落后天数。外资代理保留各市场原始交易日（A股休市而美股开市等情形），对齐留到分析阶段处理。
-- 下载的日线放在 `data/cache/px/`；若你本地 `data/daily/` 里已有同代码日线，**以本地为准，只用下载数据补本地缺的最新几天**。本地成交额按 `ASHARE_AMOUNT_UNIT` 换算，下载的已是"元"。
+- 下载的日线放在 `E:\ashare_data\daily\cache\px\`；若你本地 `data/daily/` 里已有同代码日线，**以本地为准，只用下载数据补本地缺的最新几天**。本地成交额按 `ASHARE_AMOUNT_UNIT` 换算，下载的已是"元"。
 - 侧边栏「导出标准化 CSV」可把任何数据集按程序格式导出。
 - 自动下载失败时：到官网下载文件，用侧边栏「手动导入」上传。
 
@@ -55,9 +55,10 @@ streamlit run app.py
 
 ## 3b. 使用 Tushare（推荐，更快更稳）
 1. `pip install tushare`
-2. 配置 token（任选一种；**不要把 token 提交到 GitHub**，`.gitignore` 已排除 `tushare_token.txt`）：
+2. 配置 token（任选一种；token 默认放在日线目录里、不在项目目录，不会被提交到 GitHub；旧的项目目录 `tushare_token.txt` 仍然有效，`.gitignore` 也排除了它）：
+   - 文件（推荐）：`E:\ashare_data\daily\token`，里面只写一行 token（也认同目录下的 `token.txt`，或 `token` 文件夹里的 .txt；PowerShell 的 `echo` 写出的 UTF-16 文件也能读）
    - 环境变量：`$env:TUSHARE_TOKEN="你的token"`
-   - 或在网页侧边栏「数据源 / Tushare token」里粘贴，点「保存到本地文件」
+   - 或在网页侧边栏「数据源 / Tushare token」里粘贴，点「保存到本地文件」（写到下面那个 token 文件）
 3. 数据源选「自动」时：有 token 就优先用 Tushare，失败再回退免费源；也可选「仅免费源 / 仅 Tushare」。
 4. **⑥ 本地个股日线批量更新**：把你日线目录里每只股票补到最新，格式与旧文件一致（date,open,high,low,close,volume,amount,code,name），追加写入。
    速度提升来自"按交易日取全市场"：缺 N 个交易日只需 N 次调用（逐只则要上千次）。每分钟调用上限默认 42（你的账号 daily 是 50 次/分）。
@@ -68,7 +69,7 @@ streamlit run app.py
 指数代码 000016（上证50）、000905（中证500）、000852（中证1000）同时也是个股代码（深康佳A、厦门港务、石化机械）。
 为避免把个股日线当成指数，程序对这四个指数代码**只认**：
 - 日线目录下名字含 `index` / `idx` / `指数` 的子目录里的文件（如 `stock_data_all/index/000905.csv`）；
-- 自动下载的 `data/cache/px/index_代码.csv`。
+- 自动下载的 `E:\ashare_data\daily\cache\px\index_代码.csv`。
 
 放在日线目录根部的 `000905.csv` 会被忽略（诊断表里会标 ⚠️ 已忽略）。⑥ 批量更新也不会往这几个同号文件里追加数据。
 
@@ -156,6 +157,7 @@ python score_report.py --paste-only --tail 15   # 另外列出 ② ETF、④ 融
 
 ### 这个分支里的其他改动（用之前请看一眼）
 - **演示模式现在真的能开了**：`config.py` 以前把真实日线目录写死，`ASHARE_DEMO=1` 永远不生效，而 `make_demo_data.py` 照样会写。现在 `$env:ASHARE_DEMO=1` 时一律读写 `data_demo\`，不碰真实目录；没开演示模式时行为和以前完全一样。**如果你的终端里残留着 `ASHARE_DEMO=1`，页面会进入演示模式（显示红色提示条）**，用 `Remove-Item Env:ASHARE_DEMO` 关掉。
+- **缓存目录和 token 搬到日线目录下**：自动下载缓存现在是 `E:\ashare_data\daily\cache`（原来是项目里的 `data\cache`），token 文件是 `E:\ashare_data\daily\token`。升级后第一次启动会把旧缓存里**新位置没有的文件复制过去**（只复制、不覆盖、不删除旧文件，复制完写一个 `.legacy_cache_copied.json` 标记；有失败不写标记，下次启动再试），旧的 `data\cache` 确认没问题后可以自己删。缓存是日线目录的子文件夹，所以「扫描本地日线目录」和行情索引会**跳过 cache 子文件夹**（下载的日线 `cache\px` 仍会被读取）。项目里旧的 `tushare_token.txt` 仍然有效（新位置优先），不会自动复制。
 - `make_demo_data.py` 加了安全锁：只有开着演示模式、数据目录是 `data_demo\` 才会运行，否则直接拒绝；演示数据延长到 700 个交易日，并补了外资代理 / 汇率 / 融券列。演示模式下也不会触发自动联网更新。
 - 融资融券明细新增 3 列融券字段（余额、余量、卖出量）；旧文件缺这些列时自动补空，不影响原有数据。ETF 份额拆分 / 折算当天的"净申购"会被剔除（份额 ×k 同时价格 ÷k，不是真实申赎）。
 - 总览里 ETF / 融资融券用到的行情不再被截成最近 500 天（深度回补后的历史才能用于评分）。

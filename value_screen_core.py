@@ -433,7 +433,7 @@ def run_screen(p: Optional[Params] = None, today=None) -> Result:
 
 
 def save_csv(res: Result) -> Optional[Path]:
-    """把结果存到 data/cache/value_screen/output/，返回路径。"""
+    """把结果存到 <缓存目录>/value_screen/output/，返回路径。"""
     if res.candidates is None or res.candidates.empty:
         return None
     d = vd.ROOT / "output"

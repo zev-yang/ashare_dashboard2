@@ -14,9 +14,79 @@ DATA_ROOT = BASE / ("data_demo" if DEMO else "data")
 # 本地日线目录：把你下载好的指数/ETF/个股日线 csv 放这里（可有子目录），或用环境变量指定
 DAILY_DIR = DATA_ROOT / "daily" if DEMO else Path(os.environ.get("ASHARE_DAILY_DIR", DATA_ROOT / "daily"))
 #DAILY_DIR = Path(r"D:\ashare_data\daily")
-CACHE_DIR = DATA_ROOT / "cache"
+# 自动下载缓存（融资融券 / 期指 / ETF 份额 / 下载的日线 / 更新日志…）放在「本地日线目录」下的 cache 子目录：
+# 真实模式 E:\ashare_data\daily\cache，演示模式 data_demo/daily/cache。loaders 扫描日线时会跳过这个子目录。
+# 旧版放在项目里的 data/cache（LEGACY_CACHE_DIR），下面的 migrate_legacy_cache() 第一次启动时把旧文件复制过来。
+LEGACY_CACHE_DIR = BASE / "data" / "cache"
+CACHE_DIR = DAILY_DIR / "cache"
 for _p in (DAILY_DIR, CACHE_DIR):
     _p.mkdir(parents=True, exist_ok=True)
+
+
+def migrate_legacy_cache(src=None, dst=None):
+    """把旧位置（项目里的 data/cache）的缓存复制到新缓存目录，免得把几百天的数据重新下载一遍。
+    只复制新位置还没有的文件：不覆盖、不移动、不删除旧文件（旧文件留着，确认没问题后自己删）。
+    先写成 .copying 临时文件再改名，中途断掉不会留下半截文件；有文件复制失败时不做"已完成"标记，下次启动会再试。
+    返回 dict(src, dst, copied, skipped, errors)；演示模式 / 没有可复制的旧文件 / 已经复制过 / 两个目录相同或互相包含 → 返回 None。
+    环境变量 ASHARE_SKIP_CACHE_MIGRATION=1 可以跳过（测试用）。"""
+    import json
+    import shutil
+    import time
+
+    def say(msg):                               # 在 import 阶段运行：控制台编码再怪也不能让程序启动失败
+        try:
+            print(msg, flush=True)
+        except Exception:  # noqa
+            pass
+
+    src = Path(src) if src is not None else LEGACY_CACHE_DIR
+    dst = Path(dst) if dst is not None else CACHE_DIR
+    if DEMO or os.environ.get("ASHARE_SKIP_CACHE_MIGRATION") == "1" or not src.is_dir():
+        return None
+    a, b = src.resolve(), dst.resolve()
+    if a == b or a in b.parents or b in a.parents:
+        return None
+    marker = dst / ".legacy_cache_copied.json"
+    if marker.exists():
+        return None
+    files = [p for p in src.rglob("*") if p.is_file()]
+    todo = [p for p in files if not (dst / p.relative_to(src)).exists()]
+    if not todo:                                # 没有旧文件，或新位置已经都有了：没什么可做，也不用提示
+        if files:
+            try:
+                marker.write_text("{}", encoding="utf-8")
+            except OSError:
+                pass
+        return None
+    say(f"[config] 缓存目录已改为 {dst}；正在把旧缓存 {src} 里的 {len(todo)} 个文件复制过来"
+        "（只复制缺的，旧文件不动，请稍等）…")
+    copied, errors = 0, []
+    for p in todo:
+        q = dst / p.relative_to(src)
+        tmp = q.with_name(q.name + ".copying")
+        try:
+            q.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, tmp)
+            os.replace(tmp, q)
+            copied += 1
+        except Exception as e:  # noqa
+            errors.append(f"{p.relative_to(src)}: {e}")
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    res = dict(src=str(src), dst=str(dst), copied=copied, skipped=len(files) - len(todo), errors=errors)
+    if not errors:
+        try:
+            marker.write_text(json.dumps(dict(res, time=time.strftime("%Y-%m-%d %H:%M:%S")), ensure_ascii=False, indent=1),
+                              encoding="utf-8")
+        except OSError:
+            pass
+    say(f"[config] 旧缓存复制完成：{copied} 个，失败 {len(errors)} 个。")
+    return res
+
+
+CACHE_MIGRATION = migrate_legacy_cache()      # 结果给「数据」页提示用；没有动作时是 None
 
 # 本地日线"成交额"列换算成"元"的乘数（本地是元就填 1，万元填 10000，千元填 1000）
 AMOUNT_UNIT = float(os.environ.get("ASHARE_AMOUNT_UNIT", "1"))
@@ -86,8 +156,11 @@ A50_SYMBOL = "CHA50CFD"   # 实测：新浪 XIN9 不可用，CHA50CFD 可用
 SOURCE = os.environ.get("ASHARE_SOURCE", "auto")
 # Tushare 每分钟最多调用次数（你的账号 daily 接口上限是 50 次/分，留余量用 42）
 TUSHARE_CALLS_PER_MIN = int(os.environ.get("TUSHARE_CALLS_PER_MIN", "42"))
-# token 优先读环境变量 TUSHARE_TOKEN，其次读这个文件（已在 .gitignore，不要提交到 GitHub）
-TOKEN_FILE = BASE / "tushare_token.txt"
+# token 优先读环境变量 TUSHARE_TOKEN，其次读日线目录里的 token 文件（E:\ashare_data\daily\token，里面只放 token 一行；
+# 也认同目录下的 token.txt，或 token 文件夹里的 .txt）；都没有时才读旧位置：项目目录里的 tushare_token.txt。
+# 这些文件都不在 GitHub 仓库里（旧位置的 tushare_token.txt 已在 .gitignore）。
+TOKEN_FILE = DAILY_DIR / "token"
+LEGACY_TOKEN_FILE = BASE / "tushare_token.txt"
 
 # 自动更新：收盘后（默认 17:30 后）在交易日首次打开网页、或由计划任务调用 auto_update.py 时，自动补齐最新数据。
 # 环境变量 ASHARE_AUTO_UPDATE=0 可整体关闭默认值（网页「数据」页里的开关优先）。

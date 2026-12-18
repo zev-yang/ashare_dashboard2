@@ -13,9 +13,17 @@ import tushare_src as tsrc
 from common import IDX_CODES, ETF_ALL, SEC_CODES, bump, render_freshness, run_job
 
 st.title("数据中心")
-st.caption(f"本地日线目录：`{config.DAILY_DIR}`　｜　自动下载缓存：`{config.CACHE_DIR}`")
+st.caption(f"本地日线目录：`{config.DAILY_DIR}`　｜　自动下载缓存：`{config.CACHE_DIR}`（日线目录下的 cache 子文件夹）")
 if config.DEMO:
     st.warning("演示模式：读写的是 data_demo/ 里的模拟数据。")
+_mig = getattr(config, "CACHE_MIGRATION", None)
+if _mig:
+    if _mig.get("errors"):
+        st.warning(f"缓存目录已改到 `{_mig['dst']}`，从旧位置 `{_mig['src']}` 复制时有 {len(_mig['errors'])} 个文件失败"
+                   f"（已复制 {_mig['copied']} 个）。旧文件都还在；下次启动会再试一次。第一个错误：{_mig['errors'][0]}")
+    elif _mig.get("copied"):
+        st.info(f"缓存目录已改为 `{_mig['dst']}`。已把旧位置 `{_mig['src']}` 里的 {_mig['copied']} 个文件复制过来；"
+                "旧文件没有删除，确认数据都在之后可以手动删掉旧的 data\\cache。")
 
 # ───────────── 1. 新鲜度 ─────────────
 st.subheader("1. 数据是不是最新？")
@@ -137,7 +145,14 @@ with st.container(border=True):
 # ───────────── 5. 数据源 / token ─────────────
 st.subheader("5. 数据源 / Tushare")
 with st.container(border=True):
-    st.caption("✅ 已检测到 Tushare token" if tsrc.available() else "未配置 token：只使用免费源（东财/新浪，网络不稳时会失败）。")
+    _tok, _src = tsrc.token_source()
+    if _tok:
+        st.caption(f"✅ 已检测到 Tushare token（来自 {_src}）")
+        if _src and os.path.abspath(_src) == os.path.abspath(config.LEGACY_TOKEN_FILE):
+            st.caption(f"token 现在默认放在 `{config.TOKEN_FILE}`（日线目录下，一行文字即可）。"
+                       "项目里的旧 tushare_token.txt 仍然有效；想统一的话把它复制过去，或在下面重新点「保存到本地文件」。")
+    else:
+        st.caption(f"未配置 token：只使用免费源（东财/新浪，网络不稳时会失败）。token 文件放在 `{config.TOKEN_FILE}`。")
     k1, k2 = st.columns([2, 1])
     tok = k1.text_input("Tushare token", type="password", placeholder="粘贴后点右侧按钮")
     if k2.button("仅本次使用", disabled=not tok):
@@ -145,7 +160,7 @@ with st.container(border=True):
         tsrc.reset()
         bump()
         st.rerun()
-    if k2.button("保存到本地文件", disabled=not tok, help="保存为项目目录 tushare_token.txt，已在 .gitignore，请勿提交到 GitHub"):
+    if k2.button("保存到本地文件", disabled=not tok, help="保存到日线目录下的 token 文件（不在项目目录里，不会被提交到 GitHub）"):
         tsrc.save_token(tok)
         bump()
         st.rerun()

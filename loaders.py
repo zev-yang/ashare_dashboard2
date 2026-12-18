@@ -1,4 +1,5 @@
 """本地日线读取：指数 / ETF / 个股 csv（或 parquet），列名中英文都认。"""
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -71,11 +72,17 @@ def _read_any(path: Path) -> pd.DataFrame:
 def _file_index() -> dict:
     """扫描一次本地目录，建立 代码 -> 文件路径 的索引。"""
     idx = {}
-    roots = [config.DAILY_DIR, config.CACHE_DIR / "px"]
-    for root in roots:
+    cache, px = Path(config.CACHE_DIR), Path(config.CACHE_DIR) / "px"
+    for root in (Path(config.DAILY_DIR), px):
         if not root.exists():
             continue
-        for p in sorted(root.rglob("*")):
+        found = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            here = Path(dirpath)
+            if root != px:      # 缓存目录放在日线目录里面：那里是下载缓存（复权因子、各种数据集…），不是本地行情；下载的日线 px 在下面单独扫
+                dirnames[:] = [d for d in dirnames if here / d != cache]
+            found += [here / f for f in filenames]
+        for p in sorted(found):
             if p.suffix.lower() in (".csv", ".parquet"):
                 m = _CODE_RE.search(p.stem)
                 if m:
@@ -90,7 +97,7 @@ def _is_index_code(code: str) -> bool:
 def _looks_like_index_file(p: Path) -> bool:
     """指数代码 000016/000905/000852 同时也是个股代码(深康佳A/厦门港务/石化机械)，
     所以指数文件必须放在名字含 index/idx/指数 的子目录，或文件名含这些词（自动下载的是 index_代码.csv）。"""
-    for root in (config.DAILY_DIR, config.CACHE_DIR / "px"):
+    for root in (config.CACHE_DIR / "px", config.DAILY_DIR):     # 缓存目录在日线目录里面：先试范围更小的那个
         try:
             rel = p.relative_to(root)
         except ValueError:

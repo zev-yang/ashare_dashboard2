@@ -208,6 +208,7 @@ def test_split_day_is_not_counted_as_a_subscription():
 def load_config_copy(monkeypatch, demo):
     """把 config.py 加载成独立副本（不碰真正的 config 模块，也不创建目录）。"""
     monkeypatch.setattr(pathlib.Path, "mkdir", lambda *a, **k: None)
+    monkeypatch.setenv("ASHARE_SKIP_CACHE_MIGRATION", "1")                   # 加载"真实模式"的 config 副本时不许去复制真实目录里的文件
     monkeypatch.setenv("ASHARE_DAILY_DIR", "placeholder")                    # 让 monkeypatch 负责在测试结束时还原
     monkeypatch.delenv("ASHARE_DAILY_DIR")
     monkeypatch.setenv("ASHARE_DEMO", "1") if demo else monkeypatch.delenv("ASHARE_DEMO", raising=False)
@@ -223,6 +224,8 @@ def test_demo_mode_never_points_at_the_real_daily_folder(monkeypatch):
     assert "ashare_data" not in str(demo.DAILY_DIR) and "ashare_data" not in str(demo.CACHE_DIR)
     real = load_config_copy(monkeypatch, demo=False)                         # 没开演示：和以前完全一样
     assert not real.DEMO and str(real.DAILY_DIR) == r"E:\ashare_data\daily" and real.DATA_ROOT.name == "data"
+    assert real.CACHE_DIR == real.DAILY_DIR / "cache" and real.TOKEN_FILE == real.DAILY_DIR / "token"      # 缓存、token 都跟着日线目录走
+    assert demo.CACHE_DIR == demo.DAILY_DIR / "cache" and demo.DATA_ROOT in demo.TOKEN_FILE.parents        # 演示模式同样在 data_demo 里面
 
 
 def test_auto_update_refuses_to_run_in_demo_mode(cache, monkeypatch):
@@ -241,3 +244,163 @@ def test_score_config_is_consistent(monkeypatch):
     for h in cfg["horizons"]:
         assert abs(sum(cfg["weights"][h].values()) - 1.0) < 1e-9 and set(cfg["weights"][h]) == {f"f{i}" for i in range(1, 8)}
     assert set(cfg["level_share"]) == set(cfg["weights"]["short"]) and all(0 < v < 1 for v in cfg["level_share"].values())
+
+
+# ───────────── 缓存目录搬到日线目录下、token 放到日线目录 ─────────────
+@pytest.fixture
+def mig(tmp_path, monkeypatch):
+    """在临时目录里跑一次旧缓存→新缓存的复制（真实 config 模块，关掉演示模式和"跳过"开关）。"""
+    import config
+    monkeypatch.setattr(config, "DEMO", False)
+    monkeypatch.delenv("ASHARE_SKIP_CACHE_MIGRATION", raising=False)
+    src, dst = tmp_path / "old_cache", tmp_path / "daily" / "cache"
+    (src / "adj_factor").mkdir(parents=True)
+    (src / "adj_factor" / "000001.csv").write_text("date,adj\n2026-12-01,1.0\n", encoding="utf-8")
+    (src / "margin.csv").write_text("date,rzye\n2026-12-01,5\n", encoding="utf-8")
+    dst.mkdir(parents=True)
+    return config, src, dst
+
+
+def test_cache_migration_copies_only_missing_files_and_never_touches_the_old_ones(mig):
+    config, src, dst = mig
+    (dst / "margin.csv").write_text("date,rzye\n2026-12-09,99\n", encoding="utf-8")        # 新位置已经有（更新的）：不许被旧的覆盖
+    res = config.migrate_legacy_cache(src, dst)
+    assert res["copied"] == 1 and res["skipped"] == 1 and res["errors"] == []
+    assert (dst / "adj_factor" / "000001.csv").read_text(encoding="utf-8").endswith("1.0\n")
+    assert "99" in (dst / "margin.csv").read_text(encoding="utf-8")
+    assert (src / "margin.csv").exists() and (src / "adj_factor" / "000001.csv").exists()          # 旧文件一个不动
+    assert not list(dst.rglob("*.copying"))                                                        # 不留半截临时文件
+    assert (dst / ".legacy_cache_copied.json").exists()
+    assert config.migrate_legacy_cache(src, dst) is None                                           # 做过一次就不再做
+
+
+def test_cache_migration_keeps_file_times_and_is_a_noop_when_there_is_nothing_to_do(mig, tmp_path):
+    import os
+    config, src, dst = mig
+    old = src / "margin.csv"
+    os.utime(old, (1_700_000_000, 1_700_000_000))
+    config.migrate_legacy_cache(src, dst)
+    assert int((dst / "margin.csv").stat().st_mtime) == 1_700_000_000                               # 保留修改时间（新鲜度判断会看它）
+    assert config.migrate_legacy_cache(tmp_path / "nope", dst) is None                             # 旧目录不存在
+    assert config.migrate_legacy_cache(src, src) is None and config.migrate_legacy_cache(src, src / "sub") is None
+
+
+def test_cache_migration_is_skipped_in_demo_mode_and_by_the_switch(mig, monkeypatch):
+    config, src, dst = mig
+    monkeypatch.setattr(config, "DEMO", True)
+    assert config.migrate_legacy_cache(src, dst) is None and not (dst / "margin.csv").exists()
+    monkeypatch.setattr(config, "DEMO", False)
+    monkeypatch.setenv("ASHARE_SKIP_CACHE_MIGRATION", "1")
+    assert config.migrate_legacy_cache(src, dst) is None and not (dst / "margin.csv").exists()
+
+
+def test_cache_migration_retries_after_a_failed_copy(mig, monkeypatch):
+    import shutil
+    config, src, dst = mig
+    real_copy = shutil.copy2
+
+    def flaky(a, b, *k, **kw):
+        if "margin" in str(a):
+            raise OSError("disk full")
+        return real_copy(a, b, *k, **kw)
+
+    monkeypatch.setattr(shutil, "copy2", flaky)
+    res = config.migrate_legacy_cache(src, dst)
+    assert res["copied"] == 1 and len(res["errors"]) == 1 and "margin.csv" in res["errors"][0]
+    assert not (dst / ".legacy_cache_copied.json").exists() and not list(dst.rglob("*.copying"))   # 有失败：不标记完成，下次再试
+    monkeypatch.setattr(shutil, "copy2", real_copy)
+    res = config.migrate_legacy_cache(src, dst)
+    assert res["copied"] == 1 and res["errors"] == [] and (dst / "margin.csv").exists()
+
+
+@pytest.fixture
+def daily(tmp_path, monkeypatch):
+    """日线目录里面放着缓存目录：本地个股/指数日线 + cache/px 下载的日线 + cache 里的各种数据集。"""
+    import config
+    import loaders
+    d, c = tmp_path / "daily", tmp_path / "daily" / "cache"
+    files = ["000001.csv", "index/000300.csv", "cache/px/600000.csv", "cache/px/index_000300.csv",
+             "cache/adj_factor/000002.csv", "cache/margin.csv"]
+    for f in files:
+        (d / f).parent.mkdir(parents=True, exist_ok=True)
+        (d / f).write_text("date,close\n2026-12-01,1\n", encoding="utf-8")
+    monkeypatch.setattr(config, "DAILY_DIR", d)
+    monkeypatch.setattr(config, "CACHE_DIR", c)
+    loaders.rescan()
+    yield d, c, loaders
+    loaders.rescan()
+
+
+def test_cache_folder_inside_the_daily_folder_is_not_mistaken_for_local_price_files(daily):
+    d, c, loaders = daily
+    idx = loaders._file_index()
+    assert "000002" not in idx                                            # cache/adj_factor 里的复权因子不是行情
+    assert idx["000001"] == [d / "000001.csv"]
+    assert idx["600000"] == [c / "px" / "600000.csv"]                      # 下载的日线只算一次（不会被两个根目录各扫一遍）
+    assert idx["000300"] == [d / "index" / "000300.csv", c / "px" / "index_000300.csv"]
+    assert loaders._looks_like_index_file(d / "index" / "000300.csv") and loaders._looks_like_index_file(c / "px" / "index_000300.csv")
+    assert not loaders._looks_like_index_file(d / "000001.csv") and not loaders._looks_like_index_file(c / "px" / "600000.csv")
+    scanned = loaders.scan_local_dir()
+    assert set(scanned["代码"]) == {"000001", "000300"}                    # 「扫描本地日线目录」不把缓存里的文件算进去
+
+
+@pytest.fixture
+def token_dir(tmp_path, monkeypatch):
+    import config
+    import tushare_src as tsrc
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
+    monkeypatch.setattr(config, "DEMO", False)
+    monkeypatch.setattr(config, "TOKEN_FILE", tmp_path / "daily" / "token")
+    monkeypatch.setattr(config, "LEGACY_TOKEN_FILE", tmp_path / "repo" / "tushare_token.txt")
+    (tmp_path / "daily").mkdir()
+    (tmp_path / "repo").mkdir()
+    tsrc.reset()
+    yield config, tsrc, tmp_path
+    tsrc.reset()
+
+
+def test_token_is_read_from_the_daily_folder_with_env_and_legacy_file_as_neighbours(token_dir, monkeypatch):
+    config, tsrc, tmp = token_dir
+    assert tsrc.token_source() == ("", "") and not tsrc.available()
+    config.LEGACY_TOKEN_FILE.write_text("legacy-token\n", encoding="utf-8")
+    assert tsrc.token_source() == ("legacy-token", str(config.LEGACY_TOKEN_FILE))                      # 旧位置仍然有效
+    config.TOKEN_FILE.write_text("\ufeff\n  new-token  \nsecond line ignored\n", encoding="utf-8")    # BOM、空行、空格都容忍，只取第一个非空行
+    assert tsrc.token_source() == ("new-token", str(config.TOKEN_FILE))                                # 新位置优先于旧位置
+    monkeypatch.setenv("TUSHARE_TOKEN", "env-token")
+    assert tsrc.token_source()[0] == "env-token" and tsrc.get_token() == "env-token"                   # 环境变量最优先
+    monkeypatch.delenv("TUSHARE_TOKEN")
+    config.TOKEN_FILE.unlink()
+    config.TOKEN_FILE.with_name("token.txt").write_text("txt-token", encoding="utf-8")                 # 用户把文件存成 token.txt 也认
+    assert tsrc.token_source()[0] == "txt-token"
+
+
+def test_token_file_written_by_powershell_as_utf16_is_understood(token_dir):
+    config, tsrc, tmp = token_dir
+    config.TOKEN_FILE.write_bytes("tok-utf16\r\n".encode("utf-16"))                                  # PowerShell 5：echo xxx > token
+    assert tsrc.token_source() == ("tok-utf16", str(config.TOKEN_FILE))
+    config.TOKEN_FILE.write_bytes(b"\xff\xfe\x00\x81bad")                                              # 乱码文件：当作没有，不许让整个页面崩掉
+    config.LEGACY_TOKEN_FILE.write_text("legacy-token", encoding="utf-8")
+    assert tsrc.token_source() == ("legacy-token", str(config.LEGACY_TOKEN_FILE))
+
+
+def test_token_can_also_be_a_folder_and_legacy_file_is_ignored_in_demo_mode(token_dir, monkeypatch):
+    config, tsrc, tmp = token_dir
+    config.TOKEN_FILE.mkdir()
+    (config.TOKEN_FILE / "mine.txt").write_text("folder-token", encoding="utf-8")                      # 建成了 token 文件夹：认里面的 .txt
+    assert tsrc.token_source()[0] == "folder-token"
+    (config.TOKEN_FILE / "mine.txt").unlink()
+    config.LEGACY_TOKEN_FILE.write_text("legacy-token", encoding="utf-8")
+    assert tsrc.token_source()[0] == "legacy-token"
+    monkeypatch.setattr(config, "DEMO", True)                                                           # 演示模式不许读旧位置的真实 token（免得演示数据联网）
+    assert tsrc.token_source() == ("", "")
+
+
+def test_save_token_writes_to_the_daily_folder_not_the_project(token_dir):
+    config, tsrc, tmp = token_dir
+    tsrc.save_token("  abc123  ")
+    assert config.TOKEN_FILE.read_text(encoding="utf-8").strip() == "abc123" and not config.LEGACY_TOKEN_FILE.exists()
+    assert tsrc.token_source() == ("abc123", str(config.TOKEN_FILE))
+    config.TOKEN_FILE.unlink()
+    config.TOKEN_FILE.mkdir()                                                                           # 如果 token 是个文件夹，就写进文件夹里
+    tsrc.save_token("xyz")
+    assert (config.TOKEN_FILE / "tushare_token.txt").read_text(encoding="utf-8").strip() == "xyz"

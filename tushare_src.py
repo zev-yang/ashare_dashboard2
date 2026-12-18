@@ -1,6 +1,6 @@
 """Tushare 数据源（需要 token）。
 
-token 读取顺序：环境变量 TUSHARE_TOKEN → 项目目录下 tushare_token.txt。**不要把 token 提交到 GitHub**。
+token 读取顺序：环境变量 TUSHARE_TOKEN → 日线目录里的 token（E:/ashare_data/daily/token）→ 旧位置 项目目录下 tushare_token.txt。**不要把 token 提交到 GitHub**。
 核心提速思路：stock/index/fund 的 daily 接口支持"按交易日取全市场"——补 N 个交易日只要 N 次调用，
 而不是"每只股票一次"（5500 次）。
 """
@@ -21,16 +21,53 @@ STD_COLS = ["date", "open", "high", "low", "close", "volume", "amount", "code", 
 
 
 # ───────────── token / 连接 / 限速 ─────────────
-def get_token() -> str:
+def token_files() -> list:
+    """token 文件的候选位置，靠前的优先：日线目录里的 token（文件）、token.txt、token 文件夹里的 .txt；
+    最后才是旧位置（项目目录里的 tushare_token.txt；演示模式不读旧位置，免得演示数据用上真实 token）。"""
+    p = Path(config.TOKEN_FILE)
+    out = [p, p.with_name(p.name + ".txt")]
+    if p.is_dir():
+        out = sorted(p.glob("*.txt")) + out
+    legacy = getattr(config, "LEGACY_TOKEN_FILE", None)
+    if legacy is not None and not config.DEMO:
+        out.append(Path(legacy))
+    return out
+
+
+def token_source() -> tuple:
+    """(token, 来源)：环境变量，或第一个读得到内容的 token 文件（取第一行非空内容；记事本存的 UTF-8 BOM 也认）。没有则 ("", "")。"""
     t = os.environ.get("TUSHARE_TOKEN", "").strip()
     if t:
-        return t
-    p = Path(config.TOKEN_FILE)
-    return p.read_text(encoding="utf-8").strip() if p.exists() else ""
+        return t, "环境变量 TUSHARE_TOKEN"
+    for p in token_files():
+        try:
+            if p.is_file():
+                lines = [x.strip() for x in _decode(p.read_bytes()).splitlines() if x.strip()]
+                if lines:
+                    return lines[0], str(p)
+        except (OSError, UnicodeError):
+            continue
+    return "", ""
+
+
+def _decode(b: bytes) -> str:
+    """token 文件可能是记事本的 UTF-8(带BOM)，也可能是 PowerShell 5 的 `echo xxx > token` 写出来的 UTF-16：都认。"""
+    if b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return b.decode("utf-16")
+    return b.decode("utf-8-sig")
+
+
+def get_token() -> str:
+    return token_source()[0]
 
 
 def save_token(token: str):
-    Path(config.TOKEN_FILE).write_text(token.strip(), encoding="utf-8")
+    """保存到 config.TOKEN_FILE（日线目录里的 token）；如果 token 是个文件夹，就写在文件夹里的 tushare_token.txt。"""
+    p = Path(config.TOKEN_FILE)
+    if p.is_dir():
+        p = p / "tushare_token.txt"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(token.strip(), encoding="utf-8")
     reset()
 
 

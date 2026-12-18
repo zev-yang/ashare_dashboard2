@@ -12,7 +12,7 @@
   · "近 3 个财年"随日期自动滚动（原来写死 2023-2025）；
   · 全部断点续传、增量更新；每个 update_* 返回日志列表（与 tushare_src.update_local_stock_daily 同风格）。
 
-数据落地：data/cache/value_screen/<数据集>/*.parquet （需要 pyarrow 或 fastparquet）
+数据落地：<缓存目录>/value_screen/<数据集>/*.parquet （缓存目录默认 E:\\ashare_data\\daily\\cache） （需要 pyarrow 或 fastparquet）
 """
 from __future__ import annotations
 
